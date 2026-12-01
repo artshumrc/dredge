@@ -82,8 +82,8 @@ export interface CoordinationEnv {
 // both this tab's client and relayed follower requests. The worker builds it by
 // booting the database and closing over schema introspection + search().
 export interface LocalBackend {
-  search(request: DredgeSearchRequest): DredgeSearchResponse;
-  suggest(request: DredgeSuggestRequest): DredgeSuggestResponse;
+  search(request: DredgeSearchRequest): DredgeSearchResponse | Promise<DredgeSearchResponse>;
+  suggest(request: DredgeSuggestRequest): DredgeSuggestResponse | Promise<DredgeSuggestResponse>;
 }
 
 // Boot the database and return a LocalBackend. Receives the status callback the
@@ -148,6 +148,7 @@ class Session implements CoordinatedSession {
   private channelListener: ((event: { data: unknown }) => void) | undefined;
   private backend: LocalBackend | undefined;
   private readonly relayPending = new Map<string, RelayPending>();
+  private relayQueue: Promise<void> = Promise.resolve();
   // Resolves the leadership lock's held-forever promise, releasing it.
   private releaseLock: (() => void) | undefined;
   // Aborts the queued failover request when this tab is torn down.
@@ -327,25 +328,41 @@ class Session implements CoordinatedSession {
       return;
     }
     if (message.kind === "search-request" || message.kind === "suggest-request") {
-      const backend = this.backend;
-      if (!backend) {
-        return;
-      }
-      try {
-        const reply: ChannelMessage =
-          message.kind === "search-request"
-            ? { kind: "search-response", reqId: message.reqId, response: backend.search(message.request) }
-            : { kind: "suggest-response", reqId: message.reqId, response: backend.suggest(message.request) };
-        this.channel?.postMessage(reply);
-      } catch (error) {
-        this.channel?.postMessage({
-          kind: "relay-error",
-          reqId: message.reqId,
-          error: toDredgeError(error),
-        });
-      }
+      // Answered one at a time, so replies keep request order even when the
+      // backend is asynchronous.
+      this.relayQueue = this.relayQueue.then(() => this.answerRelay(message)).catch(() => {});
     }
     // leader-ready and the relay replies are follower-directed.
+  }
+
+  private async answerRelay(
+    message: Extract<ChannelMessage, { kind: "search-request" | "suggest-request" }>,
+  ): Promise<void> {
+    const backend = this.backend;
+    if (!backend) {
+      return;
+    }
+    try {
+      const reply: ChannelMessage =
+        message.kind === "search-request"
+          ? {
+              kind: "search-response",
+              reqId: message.reqId,
+              response: await backend.search(message.request),
+            }
+          : {
+              kind: "suggest-response",
+              reqId: message.reqId,
+              response: await backend.suggest(message.request),
+            };
+      this.channel?.postMessage(reply);
+    } catch (error) {
+      this.channel?.postMessage({
+        kind: "relay-error",
+        reqId: message.reqId,
+        error: toDredgeError(error),
+      });
+    }
   }
 
   private handleAsFollower(message: ChannelMessage): void {

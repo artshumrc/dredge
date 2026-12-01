@@ -9,7 +9,7 @@ import type {
   VariantLookup,
 } from "./query";
 import { emitMatchExpression, emitProximity, ftsExactTerm, parseQuery } from "./query";
-import { normalize } from "./tokenize";
+import { normalize, tokenize } from "./tokenize";
 
 export { buildMatchExpression, emitMatchExpression, parseQuery } from "./query";
 export type { CorrectionLookup, QueryNode, VariantLookup } from "./query";
@@ -1164,6 +1164,65 @@ function resolvedFields(
   };
 }
 
+function planSearch(
+  exec: Exec,
+  schema: SchemaInfo,
+  request: DredgeSearchRequest,
+): MatchPlan | null {
+  return planMatch(exec, schema, (request.query ?? "").trim(), {
+    correct: request.correct,
+    fuzzy: request.fuzzy,
+  });
+}
+
+// One index term FTS5 reads for a query, and whether it reads it as a prefix.
+export interface ExpandedTerm {
+  term: string;
+  prefix: boolean;
+}
+
+// The emitter quotes every term, so the quoted strings of an expression are
+// exactly what FTS5 tokenizes; a trailing `*` makes the last token a prefix.
+const FTS_STRING_RE = /"((?:[^"]|"")*)"(\*)?/g;
+
+function expressionTerms(expressions: string[]): ExpandedTerm[] {
+  const terms = new Map<string, ExpandedTerm>();
+  for (const expression of expressions) {
+    for (const [, quoted, star] of expression.matchAll(FTS_STRING_RE)) {
+      const tokens = tokenize(quoted);
+      tokens.forEach(({ term }, index) => {
+        const prefix = star !== undefined && index === tokens.length - 1;
+        terms.set(`${prefix ? "*" : "="}${term}`, { term, prefix });
+      });
+    }
+  }
+  return [...terms.values()];
+}
+
+// Every expression a plan's match table, banding, proximity and positionless
+// ranking evaluate.
+function planExpressions(plan: MatchPlan): string[] {
+  return [
+    plan.matchExpr,
+    plan.exactExpr,
+    ...(plan.variantExpr === null ? [] : [plan.variantExpr]),
+    ...(plan.proximity ? [plan.proximity.phraseExpr, plan.proximity.nearExpr] : []),
+    ...plan.rankUnits,
+  ];
+}
+
+// The index terms `search` evaluates for `request`, widened exactly as it widens
+// them; empty for a browse.
+export function collectQueryExpansionTerms(
+  exec: Exec,
+  schema: SchemaInfo,
+  request: DredgeSearchRequest,
+): ExpandedTerm[] {
+  ensureVocabTable(exec);
+  const plan = planSearch(exec, schema, request);
+  return plan ? expressionTerms(planExpressions(plan)) : [];
+}
+
 // Stateless single-pass search: materialize the match, read total/hits/facets,
 // then drop the match table. This is the direct engine entry point (tests, and
 // any caller that does not want session-scoped caching). The worker serves
@@ -1177,10 +1236,7 @@ export function search(
   // Planning reads the vocabulary view to decide what is a misspelling, so it
   // has to exist before the query is planned — as it does for `suggest`.
   ensureVocabTable(exec);
-  const plan = planMatch(exec, schema, (request.query ?? "").trim(), {
-    correct: request.correct,
-    fuzzy: request.fuzzy,
-  });
+  const plan = planSearch(exec, schema, request);
 
   if (plan === null) {
     // Browse: no text query, so no FTS evaluation and no temp table — read
@@ -1437,9 +1493,13 @@ function contextCount(exec: Exec, context: SuggestContext, candidate: string): n
   const rows = exec(
     `SELECT count(*) FROM documents_fts f JOIN documents d ON d.id = f.rowid ` +
       `WHERE ${where.join(" AND ")}`,
-    [`(${context.expr}) AND ${ftsExactTerm(candidate)}`, ...context.filter.bind],
+    [contextExpression(context, candidate), ...context.filter.bind],
   );
   return Number(rows[0]?.[0] ?? 0);
+}
+
+function contextExpression(context: SuggestContext, candidate: string): string {
+  return `(${context.expr}) AND ${ftsExactTerm(candidate)}`;
 }
 
 // Keep only the candidates the context actually reaches, reporting the in-context
@@ -1478,25 +1538,58 @@ function collectSuggestions(
   request: DredgeSuggestRequest,
   context: SuggestContext | null,
 ): DredgeSuggestion[] {
-  const term = foldTerm(request.term.trim());
-  if (term.length === 0) {
-    return [];
-  }
-  const limit = Math.max(0, request.limit ?? SUGGESTION_LIMIT);
-  if (limit === 0) {
-    return [];
-  }
-  const pool = context
-    ? Math.min(MAX_CONTEXT_CANDIDATES, CONTEXT_CANDIDATE_FACTOR * limit)
-    : limit;
-  const candidates =
-    request.kind === "completion"
-      ? completions(exec, term, pool)
-      : corrections(exec, term, pool);
+  const candidates = suggestionCandidates(exec, request, context !== null);
   if (!context) {
     return candidates;
   }
-  return verifyInContext(exec, context, candidates, request.kind).slice(0, limit);
+  return verifyInContext(exec, context, candidates, request.kind).slice(
+    0,
+    suggestionLimit(request),
+  );
+}
+
+function suggestionLimit(request: DredgeSuggestRequest): number {
+  return Math.max(0, request.limit ?? SUGGESTION_LIMIT);
+}
+
+function suggestionCandidates(
+  exec: Exec,
+  request: DredgeSuggestRequest,
+  inContext: boolean,
+): DredgeSuggestion[] {
+  const term = foldTerm(request.term.trim());
+  const limit = suggestionLimit(request);
+  if (term.length === 0 || limit === 0) {
+    return [];
+  }
+  const pool = inContext
+    ? Math.min(MAX_CONTEXT_CANDIDATES, CONTEXT_CANDIDATE_FACTOR * limit)
+    : limit;
+  return request.kind === "completion"
+    ? completions(exec, term, pool)
+    : corrections(exec, term, pool);
+}
+
+// The index terms `suggest` evaluates for `request`. Only a Suggestion Context
+// reaches the full-text index; plain suggestions read the vocabulary alone.
+export function collectSuggestExpansionTerms(
+  exec: Exec,
+  schema: SchemaInfo,
+  request: DredgeSuggestRequest,
+): ExpandedTerm[] {
+  if (!request.context) {
+    return [];
+  }
+  ensureVocabTable(exec);
+  const context = planSuggestContext(exec, schema, request.context);
+  if (!context) {
+    return [];
+  }
+  return expressionTerms(
+    suggestionCandidates(exec, request, true).map((candidate) =>
+      contextExpression(context, candidate.term),
+    ),
+  );
 }
 
 // Stateless suggestion entry point, the sibling of `search`. A SearchSession
@@ -1622,10 +1715,7 @@ export class SearchSession {
   search(request: DredgeSearchRequest): DredgeSearchResponse {
     const started = performance.now();
     this.ensureVocab();
-    const plan = planMatch(this.exec, this.schema, (request.query ?? "").trim(), {
-      correct: request.correct,
-      fuzzy: request.fuzzy,
-    });
+    const plan = planSearch(this.exec, this.schema, request);
     const matchExpr = plan?.matchExpr ?? null;
     const facetNames = [
       ...new Set(facetNamesToCount(this.schema, request.includeFacets ?? false)),
