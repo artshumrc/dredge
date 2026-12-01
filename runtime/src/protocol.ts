@@ -43,7 +43,9 @@ export type DredgeErrorCode =
   | "SQLITE_BUSY_LOCKED"
   | "QUERY_FAILED"
   | "FILTER_INVALID"
-  | "QUERY_INVALID";
+  | "QUERY_INVALID"
+  | "RANGE_NOT_SUPPORTED"
+  | "RANGE_FETCH_FAILED";
 
 export interface DredgeError {
   code: DredgeErrorCode | string;
