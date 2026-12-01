@@ -8,7 +8,7 @@ The Compiler reads a `dredge.config.json`, extracts pages from `source_dir`, bui
 
 The Runtime lives in the browser. Its worker owns SQLite-WASM and the database handle; the generated or hand-written client sends search requests to that worker and receives hits, counts, and optional Facet buckets.
 
-Dredge ships a single database artifact. On a cold visit the Runtime downloads it, verifies its integrity, persists it to OPFS, and opens it; warm visitors reopen the OPFS copy directly without re-downloading.
+By default Dredge ships a single database artifact. On a cold visit the Runtime downloads it, verifies its integrity, persists it to OPFS, and opens it; warm visitors reopen the OPFS copy directly without re-downloading. [Lazy delivery](#lazy-delivery) instead ships a smaller Boot Brain and fetches the rest of the index as searches reach it.
 
 ## Installation
 
@@ -53,7 +53,7 @@ Indexing a static site and wiring search into its pages is three steps:
    console.log(response.total, response.hits, response.facets);
    ```
 
-The first `search` call lazily boots the worker; there is no separate setup step. `client.isCached()` says, without downloading anything, whether the database is already in OPFS (or open in another tab), so a page can search only when that is cheap. To serve the compiled directory under another path, pass `workerUrl` and `manifestUrl` (`/bta/dredge/dredge-worker.js`); the worker finds its WASM beside itself. Subscribe with `client.onStatus(listener)` to observe boot progress (`downloading_db` → `opening_db` → `ready`); searches resolve once the status reaches `ready`. Rapid consecutive `search` calls coalesce latest-wins, so intermediate keystrokes never reach the worker.
+The first `search` call lazily boots the worker; there is no separate setup step. `client.isCached()` says, without downloading anything, whether the database is already in OPFS (or open in another tab), so a page can search only when that is cheap. To serve the compiled directory under another path, pass `workerUrl` and `manifestUrl` (`/bta/dredge/dredge-worker.js`); the worker finds its WASM beside itself. `delivery` chooses how the index arrives: `"auto"` (the default) takes [lazy delivery](#lazy-delivery) wherever the Manifest ships it, while `"full"` or `"lazy"` insists on that mode and fails at Boot with `DELIVERY_UNAVAILABLE` where the Manifest does not ship it. Subscribe with `client.onStatus(listener)` to observe boot progress (`downloading_db` → `opening_db` → `ready`); searches resolve once the status reaches `ready`. Rapid consecutive `search` calls coalesce latest-wins, so intermediate keystrokes never reach the worker.
 
 ## Configuration
 
@@ -127,6 +127,7 @@ Keys:
 - `synonym_groups`: arrays of terms declared equivalent, merged into the generated groups. Members need not share a stem, so `["khufu", "cheops"]` works.
 - `suppressed_variants`: term pairs removed from the merged result, so an over-eager stem like `["statue", "status"]` never ships.
 - `index`: `{ "positions": false }` builds the index without word positions (FTS5 `detail=column`), a fraction of the bytes for a large body of text. See [Indexes without positions](#indexes-without-positions).
+- `delivery`: `{ "mode": "lazy" }` ships the index for lazy delivery; `mode` is `full` (the default), `lazy`, or `hybrid`. See [Lazy delivery](#lazy-delivery).
 - `source`: `{ "type": "jsonl", "path": "records.jsonl" }` reads structured records instead of HTML. See [Record input](#record-input).
 
 Every field has an explicit **role**. A Facet is indexed, filterable, and countable. A Store Field is carried into results but never indexed, filtered, or counted — use it for display-only data (image URLs, thumbnails) so it stops costing index bytes. Facets and Store Fields share one namespace; a name may not be both, and `result_fields` may reference either role. Filtering or counting on a Store Field fails loudly (`FILTER_INVALID`) rather than scanning the whole table.
@@ -163,6 +164,27 @@ A site whose data is already structured can skip HTML. With a `jsonl` source eac
 ### Indexes without positions
 
 `"index": { "positions": false }` keeps only which columns hold each term. Quoted phrases and `near()` then match as all of their terms anywhere, and the response lists each one in `unverifiedPhrases` for the page to verify against its own text. Ranking reads which columns a term appears in, weighted by Search Column and idf, since FTS5's `bm25()` scores every row 0 without positions.
+
+### Lazy delivery
+
+`"delivery": { "mode": "lazy" }` ships a **Boot Brain** in place of the Database Artifact: the same database without its FTS5 leaf blocks, which move into a pack the Runtime fetches by HTTP Range as searches reach them. A cold Boot downloads the Boot Brain, the vocabulary, and the chunk offsets; every chunk a search then hydrates is written into the visitor's OPFS copy of the Boot Brain, so a warm visit reuses it.
+
+- `mode`: `full` (the default) ships the Database Artifact alone under `manifest_version` 1. `lazy` ships only the lazy artifacts, under `manifest_version` 2 with a `lazy` section describing them. `hybrid` ships both.
+- `vocab`: `full` (the default) puts every index term in the vocabulary fetched at Boot. `split` holds back terms found on a single page, in pack buckets by two-character prefix that a search fetches only when it reads that stretch of the vocabulary.
+- `chunk_blocks`: leaf blocks per pack chunk, the unit the Runtime hydrates. An integer from 1 to 65535; defaults to 4.
+- `lazy_store` and `encode_string_facets` are reserved: `true` fails the build (`CONFIG_INVALID`) as not yet implemented.
+
+Under `full`, `vocab` and `chunk_blocks` are validated but change nothing. A lazy or hybrid build writes, beside the Manifest:
+
+- `brain.<sha>.db.br` — the Boot Brain.
+- `vocab.<sha>.fc.br` — the front-coded vocabulary.
+- `offsets.<sha>.bin.br` — where each chunk starts in the pack.
+- `fuzzy-index.<sha>.json.br` — where each held-back bucket sits in the pack (`split` only).
+- `fts.<sha>.pack` — the leaf blocks as Brotli chunks, fetched by HTTP Range.
+
+`hybrid` also writes the full `search.<sha>.db.br`; `lazy` does not. On a hybrid build the client's `delivery: "auto"` boots lazy and `"full"` boots the Database Artifact.
+
+A Range fetch that goes wrong fails the search with `RANGE_NOT_SUPPORTED` when the host answered with the whole file (HTTP 200) or a different range, and with `RANGE_FETCH_FAILED` when it failed before a response (a network error or CORS), returned an HTTP error, or cut the body short. On a hybrid build a lazy session that meets `RANGE_NOT_SUPPORTED` instead re-boots once in full delivery and replays the request. Hosting requirements are under [Runtime assets](#runtime-assets).
 
 ## Query language
 
@@ -328,6 +350,12 @@ Compile with optional metrics and Brotli quality controls:
 dredge compile --config dredge.config.json --metrics-json metrics.json --brotli-quality 5
 ```
 
+Override `delivery.mode` for one build (`--brotli-quality` sets the lazy artifacts' quality too):
+
+```sh
+dredge compile --config dredge.config.json --delivery hybrid
+```
+
 Audit the Term Variant pairings a build produced:
 
 ```sh
@@ -365,6 +393,8 @@ short max-age — a returning visitor holding a cached Runtime alongside a fresh
 artifact is the one way to meet `SCHEMA_VERSION_MISMATCH` on a correct deploy.
 
 Compression is left to the host, because a browser only decompresses a response its server marked `Content-Encoding`. Hosts that compress on the fly — GitHub Pages, Netlify, Cloudflare, Vercel — need nothing from Dredge; GitHub Pages gzips these assets including the `.wasm`. On a host configured to serve precompressed files from disk (nginx `brotli_static`/`gzip_static`, Caddy `precompressed`), `--precompress` writes a `.br` (Brotli quality 11) and `.gz` beside each asset, which takes the 1,277 kB of Runtime from 551 kB gzipped on the fly down to 454 kB. Hosts without that mechanism never request the sidecars, so leave them off.
+
+[Lazy delivery](#lazy-delivery) asks more of the host. It must answer HTTP Range requests on the `fts.<sha>.pack` with `206 Partial Content` (`Accept-Ranges: bytes`), and serve the pack byte for byte: compressing or re-encoding it on the fly breaks the ranges. Served cross-origin, those requests must pass CORS with `Content-Range` exposed (`Access-Control-Expose-Headers: Content-Range`). Where Range support is uncertain, compile `hybrid`, so a session that meets `RANGE_NOT_SUPPORTED` falls back to the full Database Artifact.
 
 Every installed file is named `dredge-*`. That is what lets a reinstall retire the previous version's content-hashed payloads instead of leaving them to accumulate; nothing else in `output_dir` — the `search.*` database artifacts included — is ever touched.
 

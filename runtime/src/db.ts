@@ -457,6 +457,8 @@ async function decompress(compressed: Uint8Array, expectedBytes: number): Promis
   return decompressed;
 }
 
+let brotliDecompress: Promise<(compressed: Uint8Array) => Uint8Array> | undefined;
+
 export async function brotliDecode(compressed: Uint8Array): Promise<Uint8Array> {
   // Decode-only brotli build (~200 KB vs brotli-wasm's ~1.1 MB encoder+decoder).
   // The worker only ever decompresses, so the import stays lazy. We import the
@@ -464,10 +466,18 @@ export async function brotliDecode(compressed: Uint8Array): Promise<Uint8Array> 
   // package's default promise-to-namespace: awaiting a module namespace breaks
   // under Node test runners that expose namespaces as thenables. `default()`
   // instantiates the wasm (fetched relative to the bundled asset in the
-  // browser) and is idempotent, so repeated decodes reuse the one instance.
-  const brotli = await import("brotli-dec-wasm/web");
-  await brotli.default();
-  return brotli.decompress(compressed);
+  // browser) but caches only a finished instance, so concurrent decodes share
+  // one pending initialization.
+  brotliDecompress ??= import("brotli-dec-wasm/web")
+    .then(async (brotli) => {
+      await brotli.default();
+      return brotli.decompress;
+    })
+    .catch((error) => {
+      brotliDecompress = undefined;
+      throw error;
+    });
+  return (await brotliDecompress)(compressed);
 }
 
 function toHex(buffer: ArrayBuffer): string {
@@ -479,6 +489,12 @@ function toHex(buffer: ArrayBuffer): string {
   return hex;
 }
 
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  // The DOM BufferSource type is backed by ArrayBuffer specifically; our bytes
+  // are a Uint8Array<ArrayBufferLike>, which is safe to hash directly.
+  return toHex(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
+}
+
 // Verify that raw (already-decompressed) database bytes hash to the sha256 the
 // manifest recorded, before anything is persisted to OPFS or opened. A
 // truncated or corrupted download must never be stored and served.
@@ -487,10 +503,7 @@ export async function verifyDatabaseHash(
   expectedSha256: string,
   what = "database",
 ): Promise<void> {
-  // The DOM BufferSource type is backed by ArrayBuffer specifically; our bytes
-  // are a Uint8Array<ArrayBufferLike>, which is safe to hash directly.
-  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
-  const actual = toHex(digest);
+  const actual = await sha256Hex(bytes);
   if (actual !== expectedSha256) {
     throw new WorkerError({
       code: "DB_STORAGE_CORRUPT",
@@ -756,16 +769,23 @@ async function fetchVerified(
   baseUrl: string,
   sha256: string,
 ): Promise<Uint8Array> {
-  const compressed = await downloadCompressed(env, fileName, baseUrl);
-  await verifyDatabaseHash(compressed, sha256, fileName);
+  const received = await downloadCompressed(env, fileName, baseUrl);
+  // A host that decodes Content-Encoding: br hands over the raw payload, which
+  // `sha256` covers. These files are too small to tell apart by length.
+  if ((await sha256Hex(received)) === sha256) {
+    return received;
+  }
+  let raw: Uint8Array;
   try {
-    return await brotliDecode(compressed);
+    raw = await brotliDecode(received);
   } catch (error) {
     throw new WorkerError({
       code: "DB_DECOMPRESS_FAILED",
       message: `Brotli decompression of ${fileName} failed: ${(error as Error).message}`,
     });
   }
+  await verifyDatabaseHash(raw, sha256, fileName);
+  return raw;
 }
 
 async function loadLazyAssets(

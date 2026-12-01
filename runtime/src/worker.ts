@@ -29,7 +29,8 @@ function status(status: DredgeStatus, detail?: string): void {
 }
 
 async function init(manifestUrl: string, reset: boolean): Promise<BootTimings> {
-  const session = await boot(manifestUrl, reset, status, browserBootEnv);
+  // Raw MATCH benchmarks need every leaf block, which a Boot Brain lacks.
+  const session = await boot(manifestUrl, reset, status, browserBootEnv, "full");
   // Unlike the search worker (which serves the user the instant boot reports
   // ready and lets persistence run detached), the harness awaits the deferred
   // background persist so the reported timings carry the completed writeOpfsMs

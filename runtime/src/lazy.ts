@@ -461,6 +461,9 @@ async function fetchRange(
   try {
     response = await fetchImpl(url, {
       headers: { Range: `bytes=${start}-${end}` },
+      // Chromium's HTTP cache serializes concurrent requests for one URL, which
+      // would turn a parallel wave into sequential round trips.
+      cache: "no-store",
       signal: controller.signal,
     });
   } catch (error) {

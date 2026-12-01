@@ -1520,6 +1520,7 @@ def test_full_delivery_keeps_the_v1_manifest_and_emits_no_lazy_files(
     assert explicit.manifest_path.read_bytes() == omitted_manifest
     for result in (omitted, explicit):
         assert result.manifest["manifest_version"] == 1
+        assert result.manifest["runtime_min_version"] == "0.5.0"
         assert set(result.manifest) == V1_MANIFEST_KEYS
         assert result.compressed_db_path is not None
         assert result.compressed_db_path.exists()
@@ -1584,18 +1585,22 @@ def test_lazy_artifacts_reconstruct_the_full_index(
     manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
     assert manifest == result.manifest
     assert manifest["manifest_version"] == 2
+    assert manifest["runtime_min_version"] == "0.7.0"
     assert manifest["delivery"] == mode
     for key in ("db_schema_version", "sqlite_page_size", "page_count", "config_hash"):
         assert key in manifest
     full_db_keys = {"db_file", "db_sha256", "db_bytes", "db_compressed_bytes", "db_compression"}
+    full_download_bytes = result.metrics["payload_report"]["lazy"]["full_download_bytes"]
     if mode == "hybrid":
         assert full_db_keys <= set(manifest)
         compressed = output_dir / manifest["db_file"]
         assert brotli.decompress(compressed.read_bytes()) == result.db_path.read_bytes()
+        assert full_download_bytes == manifest["db_compressed_bytes"]
     else:
         assert not full_db_keys & set(manifest)
         assert result.compressed_db_path is None
         assert not list(output_dir.glob("search.*.db.br"))
+        assert full_download_bytes is None
 
     lazy = manifest["lazy"]
     assert lazy["pack_format_version"] == 1
@@ -1613,7 +1618,7 @@ def test_lazy_artifacts_reconstruct_the_full_index(
         ("vocab_file", "vocab_sha256"),
         ("offsets_file", "offsets_sha256"),
     ):
-        data = (output_dir / lazy[file_key]).read_bytes()
+        data = brotli.decompress((output_dir / lazy[file_key]).read_bytes())
         assert hashlib.sha256(data).hexdigest() == lazy[sha_key]
         assert lazy[sha_key] in lazy[file_key]
     pack = (output_dir / lazy["pack_file"]).read_bytes()
@@ -1696,10 +1701,10 @@ def test_lazy_artifacts_reconstruct_the_full_index(
         buckets = lazy["fuzzy_buckets"]
         assert buckets["pack_offset"] == fts["pack_length"]
         assert buckets["pack_offset"] + buckets["pack_length"] == lazy["pack_bytes"]
-        index_data = (output_dir / buckets["index_file"]).read_bytes()
+        index_data = brotli.decompress((output_dir / buckets["index_file"]).read_bytes())
         assert hashlib.sha256(index_data).hexdigest() == buckets["index_sha256"]
         assert buckets["index_sha256"] in buckets["index_file"]
-        index = json.loads(brotli.decompress(index_data))
+        index = json.loads(index_data)
         assert all(d >= 2 or len(t) < 2 for t, d in vocab_entries)
         assert ("x", 1) in vocab_entries
         bucket_entries = []
@@ -1725,6 +1730,27 @@ def test_lazy_build_is_deterministic(tmp_path: Path) -> None:
     second = compile_site(config_path, runtime_assets=False, brotli_quality=5)
 
     assert first.manifest == second.manifest
+
+
+def test_boot_brain_hash_tracks_the_pack(tmp_path: Path) -> None:
+    brain_hashes = set()
+    for chunk_blocks in (1, 4):
+        config_path, output_dir = _write_lazy_records_project(
+            tmp_path / str(chunk_blocks), {"mode": "lazy", "chunk_blocks": chunk_blocks}
+        )
+        lazy = compile_site(config_path, runtime_assets=False, brotli_quality=5).manifest["lazy"]
+        brain_path = tmp_path / f"brain-{chunk_blocks}.db"
+        brain_path.write_bytes(brotli.decompress((output_dir / lazy["brain_file"]).read_bytes()))
+        brain = sqlite3.connect(brain_path)
+        try:
+            recorded = brain.execute("SELECT pack_sha256 FROM dredge_lazy_pack").fetchall()
+        finally:
+            brain.close()
+        pack_sha256 = hashlib.sha256((output_dir / lazy["pack_file"]).read_bytes()).hexdigest()
+        assert recorded == [(pack_sha256,)]
+        brain_hashes.add(lazy["brain_sha256"])
+
+    assert len(brain_hashes) == 2
 
 
 def test_cli_delivery_flag_overrides_config_mode(
@@ -1766,11 +1792,19 @@ def test_cli_delivery_flag_overrides_config_mode(
     assert lazy_report["vocab_bytes"] > 0
     assert lazy_report["offsets_bytes"] > 0
     assert lazy_report["fuzzy_index_bytes"] > 0
+    assert lazy_report["full_download_bytes"] == manifest["db_compressed_bytes"]
     assert "lazy_packaging" in metrics["phases"]
 
     output = capsys.readouterr().out
     assert "lazy delivery (hybrid, vocab split" in output
-    for label in ("boot brain", "vocabulary", "chunk offsets", "fuzzy index", "pack artifact"):
+    for label in (
+        "boot brain",
+        "vocabulary",
+        "chunk offsets",
+        "fuzzy index",
+        "pack artifact",
+        "full download",
+    ):
         assert label in output
 
     assert (
@@ -1806,6 +1840,7 @@ def test_cli_lazy_compile_omits_full_database_artifact(
     output = capsys.readouterr().out
     assert "compressed:" not in output
     assert "lazy delivery (lazy, vocab full" in output
+    assert "full download" not in output
 
 
 def _plan_uses_index(

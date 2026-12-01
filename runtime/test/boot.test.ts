@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { brotliCompressSync } from "node:zlib";
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
@@ -849,6 +849,9 @@ describe("lazy boot lifecycle (BootEnv seam, real SQLite)", () => {
     expect(hydrated.length).toBeGreaterThan(0);
     expect(liveFile()).toBe("");
     expect(pool.imported).toEqual([]);
+    expect(host.requests.filter((request) => request.range)).toSatisfy(
+      (requests: Array<{ cache?: string }>) => requests.every((request) => request.cache === "no-store"),
+    );
 
     releaseEstimate();
     await session.persistence;
@@ -871,10 +874,13 @@ describe("lazy boot lifecycle (BootEnv seam, real SQLite)", () => {
   ])("fails a cold boot whose download of %s fails its hash", async (_label, fileOf) => {
     const site = loadSite("lazy");
     const file = fileOf(site);
-    // Served at the Boot Brain's raw size, so it is taken as already decoded.
+    // The Boot Brain is served at its raw size, so it is taken as already
+    // decoded; the others decode cleanly to the wrong bytes.
     site.files.set(
       file,
-      new Uint8Array(file === site.manifest.lazy!.brain_file ? site.manifest.lazy!.brain_bytes : 64),
+      file === site.manifest.lazy!.brain_file
+        ? new Uint8Array(site.manifest.lazy!.brain_bytes)
+        : new Uint8Array(brotliCompressSync(new Uint8Array(64))),
     );
     const pool = new MemfsPool(sqlite3);
     const env = siteBootEnv(sqlite3, siteHost(site), pool);
@@ -887,6 +893,22 @@ describe("lazy boot lifecycle (BootEnv seam, real SQLite)", () => {
     ).rejects.toThrow("DB_STORAGE_CORRUPT");
     expect(statuses(seen)).not.toContain("ready");
     expect(pool.imported).toEqual([]);
+  });
+
+  it("boots from a host that decodes Content-Encoding: br on every .br file", async () => {
+    const site = loadSite("lazy-split");
+    const lazy = site.manifest.lazy!;
+    for (const file of [lazy.brain_file, lazy.vocab_file, lazy.offsets_file, lazy.fuzzy_buckets!.index_file]) {
+      site.files.set(file, new Uint8Array(brotliDecompressSync(site.files.get(file)!)));
+    }
+    const env = siteBootEnv(sqlite3, siteHost(site), new MemfsPool(sqlite3));
+
+    const session = await boot(SITE_MANIFEST_URL, false, recorder().status, env);
+
+    const request: DredgeSearchRequest = { ...REQUEST, fuzzy: true };
+    expect(stripElapsed(await serveBootSession(session, env).search(request))).toStrictEqual(
+      stripElapsed(full.search(request)),
+    );
   });
 
   it("warm boot reopens the grown OPFS Boot Brain without fetching it and serves hydrated chunks locally", async () => {

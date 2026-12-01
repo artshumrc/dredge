@@ -8,7 +8,8 @@ import pytest
 
 import changelog
 import dredge
-from dredge.compiler import DB_SCHEMA_VERSION, MANIFEST_VERSION
+from dredge.compiler import DB_SCHEMA_VERSION, LAZY_MANIFEST_VERSION, MANIFEST_VERSION
+from dredge.lazy import PACK_FORMAT_VERSION
 
 ROOT = Path(__file__).parents[1]
 
@@ -41,14 +42,21 @@ def test_runtime_format_versions_match_compiler() -> None:
     source = db_ts.read_text(encoding="utf-8")
     declared = {
         name: int(found.group(1))
-        for name in ("MANIFEST_VERSION", "DB_SCHEMA_VERSION")
+        for name in (
+            "MANIFEST_VERSION",
+            "LAZY_MANIFEST_VERSION",
+            "PACK_FORMAT_VERSION",
+            "DB_SCHEMA_VERSION",
+        )
         if (found := re.search(rf"^const {name} = (\d+);$", source, re.MULTILINE))
     }
 
     assert declared == {
         "MANIFEST_VERSION": MANIFEST_VERSION,
+        "LAZY_MANIFEST_VERSION": LAZY_MANIFEST_VERSION,
+        "PACK_FORMAT_VERSION": PACK_FORMAT_VERSION,
         "DB_SCHEMA_VERSION": DB_SCHEMA_VERSION,
-    }, "runtime/src/db.ts disagrees with dredge.compiler; change both together."
+    }, "runtime/src/db.ts disagrees with the compiler; change both together."
 
 
 def test_changelog_opens_with_a_populated_unreleased_section() -> None:

@@ -36,6 +36,7 @@ LAZY_MANIFEST_VERSION = 2
 # Oldest Runtime that can read what this compiler emits. Bump only when a
 # format change actually breaks older Runtimes, not on every release.
 RUNTIME_MIN_VERSION = "0.5.0"
+LAZY_RUNTIME_MIN_VERSION = "0.7.0"
 SQLITE_PAGE_SIZE = 16_384
 DB_COMPRESSION = "brotli"
 BROTLI_MIN_QUALITY = 0
@@ -1236,6 +1237,8 @@ def _compile_site(
                     quality=brotli_quality,
                     on_chunk=compress_advance,
                 )
+        if lazy is not None:
+            payload_report["lazy"]["full_download_bytes"] = db_compressed_bytes
 
         with metrics.phase("manifest_write"):
             ui.set_phase("manifest_write")
@@ -1259,7 +1262,9 @@ def _compile_site(
                 "sqlite_page_size": SQLITE_PAGE_SIZE,
                 "page_count": total,
                 "config_hash": config.config_hash,
-                "runtime_min_version": RUNTIME_MIN_VERSION,
+                "runtime_min_version": RUNTIME_MIN_VERSION
+                if lazy is None
+                else LAZY_RUNTIME_MIN_VERSION,
             }
             if lazy is not None:
                 manifest["delivery"] = delivery.mode
@@ -2914,6 +2919,10 @@ def format_payload_report(report: dict[str, Any]) -> str:
                 f"    {'fuzzy index':<28} {_format_bytes(lazy['fuzzy_index_bytes']):>12}"
             )
         lines.append(f"    {'boot download':<28} {_format_bytes(lazy['boot_bytes']):>12}")
+        if lazy["full_download_bytes"] is not None:
+            lines.append(
+                f"    {'full download':<28} {_format_bytes(lazy['full_download_bytes']):>12}"
+            )
         lines.append(
             f"    {'pack artifact':<28} {_format_bytes(lazy['pack_bytes']):>12} "
             f"{lazy['chunk_count']:>10,} chunks"

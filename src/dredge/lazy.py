@@ -87,19 +87,13 @@ def build_lazy_artifacts(
         f"<{len(chunk_offsets)}{width}", *chunk_offsets
     )
     offsets_path, offsets_sha256 = _write_hashed(
-        output_dir,
-        "offsets",
-        "bin.br",
-        brotli.compress(offsets_payload, quality=quality),
+        output_dir, "offsets", "bin.br", offsets_payload, quality
     )
     vocab_path, vocab_sha256 = _write_hashed(
-        output_dir,
-        "vocab",
-        "fc.br",
-        brotli.compress(boot_vocab.to_bytes(), quality=quality),
+        output_dir, "vocab", "fc.br", boot_vocab.to_bytes(), quality
     )
 
-    brain_path = _build_boot_brain(db_path, work_dir / "brain.db")
+    brain_path = _build_boot_brain(db_path, work_dir / "brain.db", pack_sha256)
     brain_sha256 = _sha256_file(brain_path)
     brain_compressed_path = output_dir / f"brain.{brain_sha256}.db.br"
     _brotli_compress_file(brain_path, brain_compressed_path, quality=quality)
@@ -133,10 +127,7 @@ def build_lazy_artifacts(
             fuzzy_index, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
         index_path, index_sha256 = _write_hashed(
-            output_dir,
-            "fuzzy-index",
-            "json.br",
-            brotli.compress(index_json.encode("utf-8"), quality=quality),
+            output_dir, "fuzzy-index", "json.br", index_json.encode("utf-8"), quality
         )
         fuzzy_index_bytes = index_path.stat().st_size
         section["fuzzy_buckets"] = {
@@ -319,7 +310,7 @@ def _write_fts_chunks(
     return offsets
 
 
-def _build_boot_brain(db_path: Path, brain_path: Path) -> Path:
+def _build_boot_brain(db_path: Path, brain_path: Path, pack_sha256: str) -> Path:
     shutil.copyfile(db_path, brain_path)
     connection = sqlite3.connect(brain_path)
     try:
@@ -327,6 +318,9 @@ def _build_boot_brain(db_path: Path, brain_path: Path) -> Path:
         connection.execute(
             "CREATE TABLE dredge_hydrated_chunks (chunk_id INTEGER PRIMARY KEY) WITHOUT ROWID"
         )
+        # Makes brain_sha256, the Runtime's OPFS key, change whenever the pack does.
+        connection.execute("CREATE TABLE dredge_lazy_pack (pack_sha256 TEXT NOT NULL)")
+        connection.execute("INSERT INTO dredge_lazy_pack VALUES (?)", (pack_sha256,))
         connection.commit()
         connection.execute("VACUUM")
     finally:
@@ -358,9 +352,9 @@ def _term_chunk_ids(
 
 
 def _write_hashed(
-    output_dir: Path, stem: str, suffix: str, data: bytes
+    output_dir: Path, stem: str, suffix: str, payload: bytes, quality: int
 ) -> tuple[Path, str]:
-    sha256 = hashlib.sha256(data).hexdigest()
+    sha256 = hashlib.sha256(payload).hexdigest()
     path = output_dir / f"{stem}.{sha256}.{suffix}"
-    path.write_bytes(data)
+    path.write_bytes(brotli.compress(payload, quality=quality))
     return path, sha256
