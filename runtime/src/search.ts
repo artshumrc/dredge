@@ -1313,7 +1313,7 @@ function maxEditDistance(length: number): number {
 // term beginning with `prefix`: U+10FFFF encodes to the largest UTF-8 sequence
 // there is. This is a seek hint only — `substr(term, 1, n) = prefix` is what
 // makes the predicate exact.
-function prefixUpperBound(prefix: string): string {
+export function prefixUpperBound(prefix: string): string {
   return `${prefix}\u{10FFFF}`;
 }
 

@@ -246,7 +246,7 @@ function fixturePage({
 `;
 }
 
-async function addFixturePages() {
+async function addFixturePages(root) {
   for (const [dir, pages] of [
     ["variants", VARIANT_PAGES],
     ["highlight", HIGHLIGHT_PAGES],
@@ -255,13 +255,14 @@ async function addFixturePages() {
     ["proximity", PROXIMITY_PAGES],
     ["fuzzy", FUZZY_PAGES],
   ]) {
-    const pageDir = resolve(fixtureRoot, "site", dir);
+    const pageDir = resolve(root, "site", dir);
     await mkdir(pageDir, { recursive: true });
     for (const page of pages) {
       await writeFile(resolve(pageDir, `${page.slug}.html`), fixturePage(page), "utf8");
     }
   }
-  const config = JSON.parse(await readFile(configPath, "utf8"));
+  const rootConfigPath = resolve(root, "dredge.config.json");
+  const config = JSON.parse(await readFile(rootConfigPath, "utf8"));
   config.synonym_groups = SYNONYM_GROUPS;
   // The synthetic config folds the catalog attribute into the body; naming it
   // promotes it to a Search Column, and the weight is what the ranking tests
@@ -275,12 +276,13 @@ async function addFixturePages() {
     category: { values: { collection: 8.0 } },
     revised: { recency: { max: 3.0, half_life_days: 730 } },
   };
-  await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  await writeFile(rootConfigPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  return config;
 }
 
 await rm(fixtureRoot, { recursive: true, force: true });
 run("uv", ["run", "dredge", "synth", fixtureRoot, "--count", "50", "--seed", "7"]);
-await addFixturePages();
+await addFixturePages(fixtureRoot);
 run("uv", [
   "run",
   "dredge",
@@ -290,5 +292,21 @@ run("uv", [
   "--brotli-quality",
   "1",
 ]);
+
+// Lazy delivery fixtures: a corpus large enough to span many FTS5 leaf blocks,
+// compiled once per delivery mode, one leaf block per chunk.
+const lazyRoot = resolve(fixtureRoot, "lazy");
+run("uv", ["run", "dredge", "synth", lazyRoot, "--count", "400", "--seed", "7"]);
+const lazyConfig = await addFixturePages(lazyRoot);
+for (const [outputDir, delivery] of [
+  ["full", { mode: "full" }],
+  ["lazy", { mode: "lazy", vocab: "full", chunk_blocks: 1 }],
+  ["lazy-split", { mode: "lazy", vocab: "split", chunk_blocks: 1 }],
+]) {
+  const deliveryConfigPath = resolve(lazyRoot, `dredge.${outputDir}.config.json`);
+  const config = { ...lazyConfig, output_dir: outputDir, delivery };
+  await writeFile(deliveryConfigPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  run("uv", ["run", "dredge", "compile", "--config", deliveryConfigPath, "--brotli-quality", "1"]);
+}
 
 console.log(`fixture: ${fixtureRoot}`);

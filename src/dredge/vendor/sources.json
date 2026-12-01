@@ -10,6 +10,7 @@
     "src/coordination.ts",
     "src/db.ts",
     "src/highlight.ts",
+    "src/lazy.ts",
     "src/main.ts",
     "src/protocol.ts",
     "src/query.ts",
@@ -19,5 +20,5 @@
     "src/unicode61.ts",
     "src/worker.ts"
   ],
-  "hash": "1ce478d7b2c4b13f3d1aa1492d759bdcec7b8a6c4c0a3364a220e321c947ea88"
+  "hash": "3fa447047e66ee08c93d38bedf9e5994e13ae494b29fa3757e21d962167c7272"
 }
