@@ -6,7 +6,7 @@ import {
   type DredgeSuggestResponse,
 } from "../src/client";
 
-type Post = { type: string; id: number; request?: unknown };
+type Post = { type: string; id: number; request?: unknown; delivery?: string };
 
 // Auto-answers `init` so the client reaches `ready`, then holds every request
 // until the test responds, letting a suggestion and a search be in flight at once.
@@ -90,5 +90,27 @@ describe("DredgeSearchClient suggestions", () => {
 
     worker.emit({ type: "suggestResult", id: suggestId, response: SUGGESTIONS });
     await expect(suggesting).resolves.toEqual(SUGGESTIONS);
+  });
+});
+
+describe("DredgeSearchClient delivery", () => {
+  it.each([
+    [undefined, "auto"],
+    ["full", "full"],
+    ["lazy", "lazy"],
+  ] as const)("forwards delivery %s as %s on init and isCached", async (delivery, expected) => {
+    const worker = new FakeWorker();
+    const client = new DredgeSearchClient({
+      workerFactory: () => worker as unknown as Worker,
+      ...(delivery ? { delivery } : {}),
+    });
+
+    void client.isCached();
+    await client.init();
+
+    expect(worker.posts.filter((post) => post.type !== "search")).toEqual([
+      expect.objectContaining({ type: "isCached", delivery: expected }),
+      expect.objectContaining({ type: "init", delivery: expected }),
+    ]);
   });
 });

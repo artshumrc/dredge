@@ -1,8 +1,20 @@
 /// <reference lib="webworker" />
 
-import type { BootTimings, DredgeError, DredgeManifest, DredgeStatus } from "./protocol";
+import { decodeChunkOffsets, decodeFuzzyBucketIndex, decodeVocabulary } from "./lazy";
+import type { LazyPack, VocabStore } from "./lazy";
+import type {
+  BootTimings,
+  DredgeDeliveryPreference,
+  DredgeError,
+  DredgeManifest,
+  DredgeResolvedDelivery,
+  DredgeStatus,
+  LazyManifestSection,
+} from "./protocol";
 
 const MANIFEST_VERSION = 1;
+const LAZY_MANIFEST_VERSION = 2;
+const PACK_FORMAT_VERSION = 1;
 const DB_SCHEMA_VERSION = 4;
 
 export type StatusFn = (status: DredgeStatus, detail?: string) => void;
@@ -42,9 +54,9 @@ export interface BootEnv {
   // import proceeds as before.
   estimateStorage?(): Promise<StorageEstimateLike | undefined>;
   // Whether a usable copy of the database is already at `path` in OPFS, or held
-  // open by another tab, decided without installing the pool. Optional: absent,
-  // nothing is ever reported cached.
-  hasPersisted?(path: string, sha256: string): Promise<boolean>;
+  // open by another tab leading `coordinationKey`, decided without installing the
+  // pool. Optional: absent, nothing is ever reported cached.
+  hasPersisted?(path: string, coordinationKey: string): Promise<boolean>;
 }
 
 export class WorkerError extends Error {
@@ -79,6 +91,7 @@ export type Exec = (sql: string, bind?: unknown[]) => unknown[][];
 interface OpenDatabase {
   db: unknown;
   manifest: DredgeManifest;
+  path: string;
   exec: Exec;
 }
 
@@ -219,19 +232,106 @@ async function fetchManifest(env: BootEnv, manifestUrl: string): Promise<DredgeM
   }
 }
 
+function unsupportedManifest(message: string): WorkerError {
+  return new WorkerError({ code: "SCHEMA_VERSION_MISMATCH", message });
+}
+
+function hasFields(record: unknown, keys: string[], type: "string" | "number"): boolean {
+  return (
+    typeof record === "object" &&
+    record !== null &&
+    keys.every((key) => typeof (record as Record<string, unknown>)[key] === type)
+  );
+}
+
+function hasFullDatabase(manifest: DredgeManifest): boolean {
+  return (
+    hasFields(manifest, ["db_file", "db_sha256"], "string") &&
+    hasFields(manifest, ["db_bytes", "db_compressed_bytes"], "number")
+  );
+}
+
+function isCompleteLazySection(lazy: LazyManifestSection): boolean {
+  const strings = [
+    "brain_file",
+    "brain_sha256",
+    "vocab_file",
+    "vocab_sha256",
+    "pack_file",
+    "offsets_file",
+    "offsets_sha256",
+  ];
+  return (
+    hasFields(lazy, strings, "string") &&
+    hasFields(lazy, ["brain_bytes", "brain_compressed_bytes"], "number") &&
+    hasFields(lazy.fts, ["segid", "max_pg", "blocks_per_chunk", "pack_offset"], "number") &&
+    (lazy.vocab_mode === "full" ||
+      (lazy.vocab_mode === "split" &&
+        hasFields(lazy.fuzzy_buckets, ["index_file", "index_sha256"], "string")))
+  );
+}
+
 export function validateManifest(manifest: DredgeManifest): void {
-  if (manifest.manifest_version !== MANIFEST_VERSION) {
-    throw new WorkerError({
-      code: "SCHEMA_VERSION_MISMATCH",
-      message: `Manifest version ${manifest.manifest_version} is not supported; expected ${MANIFEST_VERSION}.`,
-    });
+  const version = manifest.manifest_version;
+  if (version !== MANIFEST_VERSION && version !== LAZY_MANIFEST_VERSION) {
+    throw unsupportedManifest(
+      `Manifest version ${version} is not supported; expected ${MANIFEST_VERSION} or ${LAZY_MANIFEST_VERSION}.`,
+    );
   }
   if (manifest.db_schema_version !== DB_SCHEMA_VERSION) {
+    throw unsupportedManifest(
+      `Database schema version ${manifest.db_schema_version} is not supported; expected ${DB_SCHEMA_VERSION}.`,
+    );
+  }
+  if (version === MANIFEST_VERSION) {
+    if (!hasFullDatabase(manifest)) {
+      throw unsupportedManifest("Manifest version 1 does not describe a full database.");
+    }
+    return;
+  }
+  if (manifest.delivery !== "lazy" && manifest.delivery !== "hybrid") {
+    throw unsupportedManifest(
+      `Manifest delivery ${JSON.stringify(manifest.delivery)} is not supported; expected "lazy" or "hybrid".`,
+    );
+  }
+  const lazy = manifest.lazy;
+  if (lazy?.pack_format_version !== PACK_FORMAT_VERSION) {
+    throw unsupportedManifest(
+      `Pack format version ${lazy?.pack_format_version} is not supported; expected ${PACK_FORMAT_VERSION}.`,
+    );
+  }
+  if (!isCompleteLazySection(lazy)) {
+    throw unsupportedManifest("Manifest lazy section is incomplete.");
+  }
+  if (manifest.delivery === "hybrid" && !hasFullDatabase(manifest)) {
+    throw unsupportedManifest('A "hybrid" manifest does not describe a full database.');
+  }
+}
+
+// The delivery mode a session boots: what the deployment ships, narrowed by
+// the client's preference. "auto" takes lazy delivery wherever it is shipped.
+export function resolveDeliveryMode(
+  manifest: DredgeManifest,
+  preference: DredgeDeliveryPreference = "auto",
+): DredgeResolvedDelivery {
+  const shipped =
+    manifest.manifest_version === MANIFEST_VERSION ? "full" : (manifest.delivery ?? "lazy");
+  if (shipped === "hybrid") {
+    return preference === "full" ? "full" : "lazy";
+  }
+  if (preference !== "auto" && preference !== shipped) {
     throw new WorkerError({
-      code: "SCHEMA_VERSION_MISMATCH",
-      message: `Database schema version ${manifest.db_schema_version} is not supported; expected ${DB_SCHEMA_VERSION}.`,
+      code: "DELIVERY_UNAVAILABLE",
+      message: `This deployment ships only "${shipped}" delivery; "${preference}" was requested.`,
     });
   }
+  return shipped;
+}
+
+// Namespaces the leadership lock and relay channel. Full and lazy sessions of a
+// "hybrid" deployment hold different databases, so they never coordinate.
+export function coordinationKey(manifest: DredgeManifest, mode: DredgeResolvedDelivery): string {
+  return mode === "lazy" ? `lazy:${manifest.lazy!.brain_sha256}` : manifest.db_sha256!;
 }
 
 // Fetch and validate the manifest without booting a database. Multi-tab leader
@@ -252,23 +352,32 @@ export async function loadValidatedManifest(
 // downloads the database or installs the pool, so it is safe to ask before
 // deciding to search at all. A manifest that cannot be fetched or opened by this
 // Runtime answers false.
-export async function isDatabaseCached(env: BootEnv, manifestUrl: string): Promise<boolean> {
+export async function isDatabaseCached(
+  env: BootEnv,
+  manifestUrl: string,
+  delivery: DredgeDeliveryPreference = "auto",
+): Promise<boolean> {
   let manifest: DredgeManifest;
+  let mode: DredgeResolvedDelivery;
   try {
     manifest = await loadValidatedManifest(env, manifestUrl);
+    mode = resolveDeliveryMode(manifest, delivery);
   } catch {
     return false;
   }
-  if (opened?.manifest.db_sha256 === manifest.db_sha256) {
+  const path = dbPathFor(manifest, mode);
+  if (opened?.path === path) {
     return true;
   }
-  return (await env.hasPersisted?.(dbPathFor(manifest), manifest.db_sha256)) ?? false;
+  return (await env.hasPersisted?.(path, coordinationKey(manifest, mode))) ?? false;
 }
 
-function dbPathFor(manifest: DredgeManifest): string {
+function dbPathFor(manifest: DredgeManifest, mode: DredgeResolvedDelivery): string {
   // Namespace the stored database by its content hash so a new database never
   // collides with a stale one.
-  return `/dredge/${manifest.db_sha256}.db`;
+  return mode === "lazy"
+    ? `/dredge/lazy-${manifest.lazy!.brain_sha256}.db`
+    : `/dredge/${manifest.db_sha256}.db`;
 }
 
 function poolHasFile(path: string): boolean {
@@ -302,13 +411,13 @@ async function downloadCompressed(
   } catch (error) {
     throw new WorkerError({
       code: "DB_DOWNLOAD_FAILED",
-      message: `Failed to download database: ${(error as Error).message}`,
+      message: `Failed to download ${fileName}: ${(error as Error).message}`,
     });
   }
   if (!response.ok) {
     throw new WorkerError({
       code: "DB_DOWNLOAD_FAILED",
-      message: `Database request returned HTTP ${response.status}`,
+      message: `Request for ${fileName} returned HTTP ${response.status}`,
     });
   }
   const buffer = await response.arrayBuffer();
@@ -332,17 +441,7 @@ async function decompress(compressed: Uint8Array, expectedBytes: number): Promis
   }
   let decompressed: Uint8Array;
   try {
-    // Decode-only brotli build (~200 KB vs brotli-wasm's ~1.1 MB encoder+decoder).
-    // The worker only ever decompresses; this lazy import is reached solely when
-    // the host did NOT transparently decode Content-Encoding: br. We import the
-    // `/web` (wasm-pack) entry and its named `decompress` rather than awaiting the
-    // package's default promise-to-namespace: awaiting a module namespace breaks
-    // under Node test runners that expose namespaces as thenables. `default()`
-    // instantiates the wasm (fetched relative to the bundled asset in the
-    // browser) and is idempotent, so repeated decodes reuse the one instance.
-    const brotli = await import("brotli-dec-wasm/web");
-    await brotli.default();
-    decompressed = brotli.decompress(compressed);
+    decompressed = await brotliDecode(compressed);
   } catch (error) {
     throw new WorkerError({
       code: "DB_DECOMPRESS_FAILED",
@@ -356,6 +455,19 @@ async function decompress(compressed: Uint8Array, expectedBytes: number): Promis
     });
   }
   return decompressed;
+}
+
+export async function brotliDecode(compressed: Uint8Array): Promise<Uint8Array> {
+  // Decode-only brotli build (~200 KB vs brotli-wasm's ~1.1 MB encoder+decoder).
+  // The worker only ever decompresses, so the import stays lazy. We import the
+  // `/web` (wasm-pack) entry and its named `decompress` rather than awaiting the
+  // package's default promise-to-namespace: awaiting a module namespace breaks
+  // under Node test runners that expose namespaces as thenables. `default()`
+  // instantiates the wasm (fetched relative to the bundled asset in the
+  // browser) and is idempotent, so repeated decodes reuse the one instance.
+  const brotli = await import("brotli-dec-wasm/web");
+  await brotli.default();
+  return brotli.decompress(compressed);
 }
 
 function toHex(buffer: ArrayBuffer): string {
@@ -373,6 +485,7 @@ function toHex(buffer: ArrayBuffer): string {
 export async function verifyDatabaseHash(
   bytes: Uint8Array,
   expectedSha256: string,
+  what = "database",
 ): Promise<void> {
   // The DOM BufferSource type is backed by ArrayBuffer specifically; our bytes
   // are a Uint8Array<ArrayBufferLike>, which is safe to hash directly.
@@ -381,16 +494,22 @@ export async function verifyDatabaseHash(
   if (actual !== expectedSha256) {
     throw new WorkerError({
       code: "DB_STORAGE_CORRUPT",
-      message: `Downloaded database failed integrity check: sha256 ${actual} does not match manifest ${expectedSha256}.`,
+      message: `Downloaded ${what} failed integrity check: sha256 ${actual} does not match manifest ${expectedSha256}.`,
     });
   }
 }
 
-function cleanupStaleDatabases(keepPath: string): void {
+// Keeps both copies of a "hybrid" deployment, so a session that fell back from
+// lazy to full delivery reopens either warm on its next visit.
+function cleanupStaleDatabases(manifest: DredgeManifest): void {
+  const keep = [
+    ...(manifest.db_sha256 ? [dbPathFor(manifest, "full")] : []),
+    ...(manifest.lazy ? [dbPathFor(manifest, "lazy")] : []),
+  ];
   try {
     const names: string[] = poolUtil.getFileNames();
     for (const name of names) {
-      if (name.startsWith("/dredge/") && name !== keepPath) {
+      if (name.startsWith("/dredge/") && !keep.includes(name)) {
         try {
           poolUtil.unlink(name);
         } catch {
@@ -410,9 +529,8 @@ function applyReadOnlyPragmas(db: any): void {
   db.exec("PRAGMA cache_size = -131072"); // 128 MB, enough to hold the whole DB
   db.exec("PRAGMA temp_store = MEMORY");
   // PRAGMA query_only is intentionally NOT set: single-pass query execution
-  // builds a per-request TEMP TABLE holding the FTS match, and query_only = 1
-  // forbids CREATE TABLE. The database file itself is opened read-only via the
-  // SAH pool / in-memory deserialize, so writes can only ever touch temp.
+  // builds a per-request TEMP TABLE holding the FTS match, and lazy delivery
+  // hydrates FTS5 leaf blocks into the Boot Brain itself.
 }
 
 function openDatabaseHandle(path: string): unknown {
@@ -441,7 +559,8 @@ function openInMemoryDatabase(bytes: Uint8Array): unknown {
       pointer,
       bytes.byteLength,
       bytes.byteLength,
-      sqlite3.capi.SQLITE_DESERIALIZE_FREEONCLOSE,
+      // Resizeable so lazy hydration can grow the Boot Brain in memory.
+      sqlite3.capi.SQLITE_DESERIALIZE_FREEONCLOSE | sqlite3.capi.SQLITE_DESERIALIZE_RESIZEABLE,
     );
     db.checkRc(rc);
     applyReadOnlyPragmas(db);
@@ -578,10 +697,10 @@ export function getManifest(): DredgeManifest | undefined {
 
 // Install a freshly opened handle as the active database. No prior handle is
 // closed — a worker boots the database exactly once per session.
-function installDatabase(db: unknown, manifest: DredgeManifest): void {
+function installDatabase(db: unknown, manifest: DredgeManifest, path: string): void {
   const { exec, finalize } = makeExec(db);
   statementCacheFinalizer = finalize;
-  opened = { db, manifest, exec };
+  opened = { db, manifest, path, exec };
 }
 
 // OPFS quota preflight. Returns true when it is safe to persist the database to
@@ -606,7 +725,17 @@ async function hasStorageHeadroom(env: BootEnv, dbBytes: number): Promise<boolea
   return headroom >= dbBytes * 1.1;
 }
 
+// What a lazy session needs beside the Boot Brain to hydrate it.
+export interface LazyAssets {
+  vocab: VocabStore;
+  pack: LazyPack;
+}
+
 export interface BootSession {
+  manifest: DredgeManifest;
+  mode: DredgeResolvedDelivery;
+  // Present in lazy mode only.
+  lazy?: LazyAssets;
   // Timings for the database boot() opened.
   timings: BootTimings;
   // Whether the database was opened from the OPFS cache (a warm visit).
@@ -619,6 +748,49 @@ export interface BootSession {
   // the completed `timings.writeOpfsMs` (the benchmark harness and tests). Absent
   // on warm visits and memory-only backends, which never persist in background.
   persistence?: Promise<void>;
+}
+
+async function fetchVerified(
+  env: BootEnv,
+  fileName: string,
+  baseUrl: string,
+  sha256: string,
+): Promise<Uint8Array> {
+  const compressed = await downloadCompressed(env, fileName, baseUrl);
+  await verifyDatabaseHash(compressed, sha256, fileName);
+  try {
+    return await brotliDecode(compressed);
+  } catch (error) {
+    throw new WorkerError({
+      code: "DB_DECOMPRESS_FAILED",
+      message: `Brotli decompression of ${fileName} failed: ${(error as Error).message}`,
+    });
+  }
+}
+
+async function loadLazyAssets(
+  env: BootEnv,
+  lazy: LazyManifestSection,
+  baseUrl: string,
+): Promise<LazyAssets> {
+  const buckets = lazy.vocab_mode === "split" ? lazy.fuzzy_buckets : undefined;
+  const [vocab, offsets, bucketIndex] = await Promise.all([
+    fetchVerified(env, lazy.vocab_file, baseUrl, lazy.vocab_sha256),
+    fetchVerified(env, lazy.offsets_file, baseUrl, lazy.offsets_sha256),
+    buckets && fetchVerified(env, buckets.index_file, baseUrl, buckets.index_sha256),
+  ]);
+  return {
+    vocab: decodeVocabulary(vocab, lazy.vocab_mode),
+    pack: {
+      segid: lazy.fts.segid,
+      max_pg: lazy.fts.max_pg,
+      blocks_per_chunk: lazy.fts.blocks_per_chunk,
+      chunkOffsets: decodeChunkOffsets(offsets),
+      packUrl: new URL(lazy.pack_file, baseUrl).toString(),
+      ftsPackOffset: lazy.fts.pack_offset,
+      ...(bucketIndex ? { fuzzyBucketIndex: decodeFuzzyBucketIndex(bucketIndex) } : {}),
+    },
+  };
 }
 
 // Deferred OPFS persistence for a cold visit. Runs after `ready` so time-to-
@@ -636,14 +808,15 @@ async function persistInBackground(
   env: BootEnv,
   status: StatusFn,
   dbPath: string,
-  raw: Uint8Array,
+  snapshot: () => Uint8Array,
+  dbBytes: number,
   manifest: DredgeManifest,
   timings: BootTimings,
 ): Promise<void> {
   if (generation !== bootGeneration || !opened) {
     return;
   }
-  if (!(await hasStorageHeadroom(env, manifest.db_bytes))) {
+  if (!(await hasStorageHeadroom(env, dbBytes))) {
     status(
       "checking_storage",
       "insufficient storage quota to persist the database; keeping it in memory for this session.",
@@ -661,7 +834,7 @@ async function persistInBackground(
   status("writing_opfs");
   const writeStart = performance.now();
   try {
-    poolUtil.importDb(dbPath, raw);
+    poolUtil.importDb(dbPath, snapshot());
   } catch (error) {
     status(
       "checking_storage",
@@ -669,7 +842,7 @@ async function persistInBackground(
     );
     return;
   }
-  cleanupStaleDatabases(dbPath);
+  cleanupStaleDatabases(manifest);
   timings.writeOpfsMs = performance.now() - writeStart;
   if (generation === bootGeneration) {
     swapToOpfs(dbPath, manifest);
@@ -698,7 +871,7 @@ function swapToOpfs(dbPath: string, manifest: DredgeManifest): void {
   }
   const previous = opened.db;
   clearConnectionCaches();
-  installDatabase(opfsDb, manifest);
+  installDatabase(opfsDb, manifest, dbPath);
   try {
     (previous as any).close();
   } catch {
@@ -711,6 +884,7 @@ export async function boot(
   reset: boolean,
   status: StatusFn,
   env: BootEnv,
+  delivery: DredgeDeliveryPreference = "auto",
 ): Promise<BootSession> {
   status("checking_support");
   await ensureSqlite(env, status);
@@ -723,11 +897,26 @@ export async function boot(
   status("fetching_manifest");
   const manifest = await fetchManifest(env, manifestUrl);
   validateManifest(manifest);
+  const mode = resolveDeliveryMode(manifest, delivery);
   const manifestDone = performance.now();
   const manifestBase = resolveManifestBase(manifestUrl);
 
   const useOpfs = backend === "opfs";
-  const dbPath = dbPathFor(manifest);
+  const dbPath = dbPathFor(manifest, mode);
+  const lazy = mode === "lazy" ? manifest.lazy! : undefined;
+  const source = lazy
+    ? {
+        file: lazy.brain_file,
+        sha256: lazy.brain_sha256,
+        bytes: lazy.brain_bytes,
+        compressedBytes: lazy.brain_compressed_bytes,
+      }
+    : {
+        file: manifest.db_file!,
+        sha256: manifest.db_sha256!,
+        bytes: manifest.db_bytes!,
+        compressedBytes: manifest.db_compressed_bytes!,
+      };
 
   if (useOpfs && reset) {
     // Force a cold boot: drop any cached database so the warm path below is
@@ -743,17 +932,22 @@ export async function boot(
   }
 
   // Warm visit: the database is already persisted in OPFS. Open it directly —
-  // no download, no decompression.
+  // no download, no decompression. A Boot Brain is not re-hashed: the chunks it
+  // has hydrated since make it legitimately differ from `brain_sha256`.
   if (useOpfs && !reset && poolHasFile(dbPath)) {
     status("checking_storage");
+    const lazyAssets = lazy && (await loadLazyAssets(env, lazy, manifestBase));
     status("opening_db");
     const openStart = performance.now();
     closeDatabase();
     const db = openDatabaseHandle(dbPath);
     const openMs = performance.now() - openStart;
-    installDatabase(db, manifest);
+    installDatabase(db, manifest, dbPath);
     status("ready");
     return {
+      manifest,
+      mode,
+      lazy: lazyAssets,
       timings: {
         fromCache: true,
         manifestMs: manifestDone - t0,
@@ -762,8 +956,8 @@ export async function boot(
         writeOpfsMs: 0,
         openMs,
         totalMs: performance.now() - t0,
-        compressedBytes: manifest.db_compressed_bytes,
-        decompressedBytes: manifest.db_bytes,
+        compressedBytes: source.compressedBytes,
+        decompressedBytes: source.bytes,
       },
       fromCache: true,
     };
@@ -775,13 +969,16 @@ export async function boot(
   // fatal — it propagates, failing boot, and gates both open and persist.
   status("downloading_db");
   const downloadStart = performance.now();
-  const compressed = await downloadCompressed(env, manifest.db_file, manifestBase);
+  const [compressed, lazyAssets] = await Promise.all([
+    downloadCompressed(env, source.file, manifestBase),
+    lazy && loadLazyAssets(env, lazy, manifestBase),
+  ]);
   const downloadMs = performance.now() - downloadStart;
 
   status("decompressing_db");
   const decompressStart = performance.now();
-  const raw = await decompress(compressed, manifest.db_bytes);
-  await verifyDatabaseHash(raw, manifest.db_sha256);
+  const raw = await decompress(compressed, source.bytes);
+  await verifyDatabaseHash(raw, source.sha256);
   const decompressMs = performance.now() - decompressStart;
 
   // Open the verified bytes in memory and report ready. Time-to-ready (`totalMs`)
@@ -792,7 +989,7 @@ export async function boot(
   const openStart = performance.now();
   const memoryDb = openInMemoryDatabase(raw);
   const openMs = performance.now() - openStart;
-  installDatabase(memoryDb, manifest);
+  installDatabase(memoryDb, manifest, dbPath);
   status("ready");
 
   const timings: BootTimings = {
@@ -808,12 +1005,20 @@ export async function boot(
     decompressedBytes: raw.byteLength,
   };
 
+  // A Boot Brain is persisted from a snapshot of the live in-memory copy, taken
+  // in the same synchronous turn as the swap. Hydration commits synchronously
+  // too, so every chunk hydrated before the swap travels into OPFS with it, and
+  // none can land between snapshot and swap.
+  const snapshot = lazy
+    ? () => sqlite3.capi.sqlite3_js_db_export(opened!.db) as Uint8Array
+    : () => raw;
+
   // Only an OPFS-capable session persists. A memory-only backend (no pool, or a
   // failed pool install) keeps the in-memory database for the session as before,
   // with no background work and no swap.
   const persistence = useOpfs
-    ? persistInBackground(generation, env, status, dbPath, raw, manifest, timings)
+    ? persistInBackground(generation, env, status, dbPath, snapshot, source.bytes, manifest, timings)
     : undefined;
 
-  return { timings, fromCache: false, persistence };
+  return { manifest, mode, lazy: lazyAssets, timings, fromCache: false, persistence };
 }

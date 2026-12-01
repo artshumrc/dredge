@@ -179,6 +179,9 @@ export type DredgeErrorCode =
   | "QUERY_FAILED"
   | "FILTER_INVALID"
   | "QUERY_INVALID"
+  | "RANGE_NOT_SUPPORTED"
+  | "RANGE_FETCH_FAILED"
+  | "DELIVERY_UNAVAILABLE"
   | "CLIENT_NOT_READY"
   | "STALE_RESPONSE"
   | "WORKER_ERROR"
@@ -190,11 +193,15 @@ export interface DredgeError {
   details?: unknown;
 }
 
+// "auto" takes lazy delivery wherever the deployment ships it; "full" and
+// "lazy" require that mode and otherwise fail init with DELIVERY_UNAVAILABLE.
+export type DredgeDeliveryPreference = "auto" | "full" | "lazy";
+
 export type DredgeWorkerRequest =
-  | { type: "init"; id: number; manifestUrl: string }
+  | { type: "init"; id: number; manifestUrl: string; delivery?: DredgeDeliveryPreference }
   | { type: "search"; id: number; request: DredgeSearchRequest }
   | { type: "suggest"; id: number; request: DredgeSuggestRequest }
-  | { type: "isCached"; id: number; manifestUrl: string }
+  | { type: "isCached"; id: number; manifestUrl: string; delivery?: DredgeDeliveryPreference }
   | { type: "destroy"; id: number };
 
 export type DredgeWorkerResponse =
@@ -208,6 +215,7 @@ export type DredgeWorkerResponse =
 export interface DredgeClientOptions {
   workerUrl?: string | URL;
   manifestUrl?: string;
+  delivery?: DredgeDeliveryPreference;
   workerFactory?: (url: string | URL) => Worker;
 }
 
@@ -238,6 +246,7 @@ export class DredgeClientError extends Error {
 export class DredgeSearchClient {
   private readonly workerUrl: string | URL;
   private readonly manifestUrl: string;
+  private readonly delivery: DredgeDeliveryPreference;
   private readonly workerFactory?: (url: string | URL) => Worker;
   private worker: Worker | undefined;
   private status: DredgeStatus = "idle";
@@ -267,6 +276,7 @@ export class DredgeSearchClient {
   constructor(options: DredgeClientOptions = {}) {
     this.workerUrl = options.workerUrl ?? DEFAULT_WORKER_URL;
     this.manifestUrl = pageUrl(options.manifestUrl ?? DEFAULT_MANIFEST_URL);
+    this.delivery = options.delivery ?? "auto";
     this.workerFactory = options.workerFactory;
   }
 
@@ -295,7 +305,12 @@ export class DredgeSearchClient {
 
     const worker = this.ensureWorker();
     const id = this.allocateRequestId();
-    const message: DredgeWorkerRequest = { type: "init", id, manifestUrl: this.manifestUrl };
+    const message: DredgeWorkerRequest = {
+      type: "init",
+      id,
+      manifestUrl: this.manifestUrl,
+      delivery: this.delivery,
+    };
     this.setStatus("checking_support");
     this.initPromise = new Promise<void>((resolve, reject) => {
       this.pending.set(id, { kind: "init", resolve, reject });
@@ -377,7 +392,12 @@ export class DredgeSearchClient {
     const id = this.allocateRequestId();
     return new Promise<boolean>((resolve, reject) => {
       this.pending.set(id, { kind: "cached", resolve, reject });
-      const message: DredgeWorkerRequest = { type: "isCached", id, manifestUrl: this.manifestUrl };
+      const message: DredgeWorkerRequest = {
+        type: "isCached",
+        id,
+        manifestUrl: this.manifestUrl,
+        delivery: this.delivery,
+      };
       worker.postMessage(message);
     });
   }

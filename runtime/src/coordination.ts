@@ -92,9 +92,9 @@ export interface LocalBackend {
 export type BootLocal = (status: StatusFn) => Promise<LocalBackend>;
 
 export interface CoordinatedSessionOptions {
-  // sha256 of the shipped database; namespaces the lock and channel so tabs on
-  // different deployments (or across a redeploy) never coordinate with each
-  // other.
+  // The deployment's coordination key (see `coordinationKey` in db.ts);
+  // namespaces the lock and channel so tabs on different deployments, across a
+  // redeploy, or in different delivery modes never coordinate with each other.
   manifestSha: string;
   // Status sink for this tab's client (the worker forwards these on).
   status: StatusFn;

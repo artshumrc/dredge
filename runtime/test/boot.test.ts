@@ -1,11 +1,32 @@
 import { createHash } from "node:crypto";
 import { brotliCompressSync } from "node:zlib";
 
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
-import { boot, closeDatabase, getExec, resetBootStateForTests, toDredgeError } from "../src/db";
+import {
+  boot,
+  closeDatabase,
+  getExec,
+  isDatabaseCached,
+  resetBootStateForTests,
+  resolveDeliveryMode,
+  toDredgeError,
+  validateManifest,
+} from "../src/db";
 import type { BootEnv, PoolLike, StorageEstimateLike } from "../src/db";
-import type { DredgeManifest, DredgeStatus } from "../src/protocol";
+import { serveBootSession } from "../src/local-backend";
+import type { DredgeDeliveryPreference, DredgeManifest, DredgeStatus } from "../src/protocol";
+import type { DredgeSearchRequest } from "../src/search";
+import {
+  MANIFEST_URL as SITE_MANIFEST_URL,
+  MemfsPool,
+  loadSite,
+  loadSqlite,
+  openFullReference,
+  siteBootEnv,
+  siteHost,
+  stripElapsed,
+} from "./lazy-site";
 
 // Boot lifecycle exercised through the injected BootEnv seam: a cold boot
 // downloads + verifies the database, opens it in memory to reach ready, then
@@ -659,5 +680,290 @@ describe("database boot lifecycle (BootEnv seam)", () => {
     // bytes.
     expect(pool.imported).toEqual([{ path: fullPath, bytes: fullRaw }]);
     expect(statuses(seen)).toContain("ready");
+  });
+});
+
+function errorCode(run: () => unknown): string | undefined {
+  try {
+    run();
+  } catch (error) {
+    return toDredgeError(error).code;
+  }
+  return undefined;
+}
+
+describe("manifest versions and delivery resolution", () => {
+  const full = makeManifest();
+  const lazy = loadSite("lazy").manifest;
+  const split = loadSite("lazy-split").manifest;
+  const hybrid = loadSite("hybrid").manifest;
+
+  it.each([
+    ["v1 full", full],
+    ["v2 lazy", lazy],
+    ["v2 lazy with a split vocabulary", split],
+    ["v2 hybrid", hybrid],
+  ])("accepts a %s manifest", (_label, manifest) => {
+    expect(() => validateManifest(manifest)).not.toThrow();
+  });
+
+  it.each([
+    ["an unknown manifest version", { ...lazy, manifest_version: 3 }],
+    ["an unknown pack format", { ...lazy, lazy: { ...lazy.lazy!, pack_format_version: 2 } }],
+    ["a v2 manifest without a delivery mode", { ...lazy, delivery: undefined }],
+    ["a v2 manifest without a lazy section", { ...hybrid, lazy: undefined }],
+    ["a hybrid manifest without the full database", { ...lazy, delivery: "hybrid" as const }],
+    ["a split vocabulary without its fuzzy index", { ...split, lazy: { ...split.lazy!, fuzzy_buckets: undefined } }],
+    ["a v1 manifest without the full database", { ...full, db_file: undefined }],
+  ])("rejects %s with SCHEMA_VERSION_MISMATCH", (_label, manifest) => {
+    expect(errorCode(() => validateManifest(manifest as DredgeManifest))).toBe("SCHEMA_VERSION_MISMATCH");
+  });
+
+  it.each([
+    [full, "auto", "full"],
+    [full, "full", "full"],
+    [full, "lazy", "DELIVERY_UNAVAILABLE"],
+    [lazy, "auto", "lazy"],
+    [lazy, "lazy", "lazy"],
+    [lazy, "full", "DELIVERY_UNAVAILABLE"],
+    [hybrid, "auto", "lazy"],
+    [hybrid, "lazy", "lazy"],
+    [hybrid, "full", "full"],
+  ] as Array<[DredgeManifest, DredgeDeliveryPreference, string]>)(
+    "resolves %# to %s",
+    (manifest, preference, expected) => {
+      let resolved: string;
+      try {
+        resolved = resolveDeliveryMode(manifest, preference);
+      } catch (error) {
+        resolved = toDredgeError(error).code;
+      }
+      expect(resolved).toBe(expected);
+    },
+  );
+
+  it("fails boot with DELIVERY_UNAVAILABLE when a lazy-only site is asked for full delivery", async () => {
+    const site = loadSite("lazy");
+    const host = siteHost(site);
+    const { env } = makeEnv({ fetch: host.fetch });
+    const { status } = recorder();
+
+    await expect(
+      boot(SITE_MANIFEST_URL, false, status, env, "full").catch((error) => {
+        throw new Error(toDredgeError(error).code);
+      }),
+    ).rejects.toThrow("DELIVERY_UNAVAILABLE");
+    expect(host.requests.map((request) => request.file)).toEqual(["search-manifest.json"]);
+  });
+});
+
+describe("isDatabaseCached under each delivery mode", () => {
+  const site = loadSite("hybrid");
+  const lazy = site.manifest.lazy!;
+  const lazyPath = `/dredge/lazy-${lazy.brain_sha256}.db`;
+  const fullPath = `/dredge/${site.manifest.db_sha256}.db`;
+
+  function cachedEnv(site: ReturnType<typeof loadSite>, persisted: string[]) {
+    const keys: string[] = [];
+    const { env } = makeEnv({ fetch: siteHost(site).fetch });
+    env.hasPersisted = async (path, key) => {
+      keys.push(key);
+      return persisted.includes(path);
+    };
+    return { env, keys };
+  }
+
+  it("checks the Boot Brain's OPFS path for lazy delivery and the database's for full", async () => {
+    const { env, keys } = cachedEnv(site, [lazyPath]);
+    expect(await isDatabaseCached(env, SITE_MANIFEST_URL)).toBe(true);
+    expect(await isDatabaseCached(env, SITE_MANIFEST_URL, "lazy")).toBe(true);
+    expect(await isDatabaseCached(env, SITE_MANIFEST_URL, "full")).toBe(false);
+    expect(keys).toEqual([`lazy:${lazy.brain_sha256}`, `lazy:${lazy.brain_sha256}`, site.manifest.db_sha256]);
+
+    const onlyFull = cachedEnv(site, [fullPath]);
+    expect(await isDatabaseCached(onlyFull.env, SITE_MANIFEST_URL)).toBe(false);
+    expect(await isDatabaseCached(onlyFull.env, SITE_MANIFEST_URL, "full")).toBe(true);
+  });
+
+  it("answers false for a delivery mode the deployment does not ship", async () => {
+    const lazyOnly = cachedEnv(loadSite("lazy"), [lazyPath, fullPath]);
+    expect(await isDatabaseCached(lazyOnly.env, SITE_MANIFEST_URL, "full")).toBe(false);
+    expect(lazyOnly.keys).toEqual([]);
+
+    const fullOnly = makeEnv({ pool: new FakePool({ [FULL_PATH]: FULL_BYTES }) }).env;
+    fullOnly.hasPersisted = async (path) => path === FULL_PATH;
+    expect(await isDatabaseCached(fullOnly, MANIFEST_URL, "lazy")).toBe(false);
+    expect(await isDatabaseCached(fullOnly, MANIFEST_URL)).toBe(true);
+  });
+});
+
+describe("lazy boot lifecycle (BootEnv seam, real SQLite)", () => {
+  let sqlite3: any;
+  const full = openFullReference();
+  const REQUEST: DredgeSearchRequest = { query: "alabaster basalt temple", limit: 50 };
+
+  beforeAll(async () => {
+    sqlite3 = await loadSqlite();
+  });
+
+  afterEach(() => {
+    closeDatabase();
+  });
+
+  const liveFile = () => String(getExec()("PRAGMA database_list")[0][2]);
+  const chunkIds = () =>
+    getExec()("SELECT chunk_id FROM dredge_hydrated_chunks ORDER BY chunk_id").map((row) => row[0]);
+  const ranges = (requests: Array<{ range?: string }>) => requests.filter((request) => request.range);
+
+  it("cold boot fetches only the Boot Brain, vocabulary and offsets, and carries pre-swap hydration into OPFS", async () => {
+    const site = loadSite("hybrid");
+    const lazy = site.manifest.lazy!;
+    const host = siteHost(site);
+    const pool = new MemfsPool(sqlite3);
+    let releaseEstimate!: () => void;
+    const gate = new Promise<void>((resolve) => (releaseEstimate = resolve));
+    const env = siteBootEnv(sqlite3, host, pool, {
+      estimateStorage: async () => {
+        await gate;
+        return undefined;
+      },
+    });
+    const { status, seen } = recorder();
+
+    const session = await boot(SITE_MANIFEST_URL, false, status, env);
+
+    expect(session.mode).toBe("lazy");
+    expect(statuses(seen)).toContain("ready");
+    expect(host.requests.map((request) => request.file).sort()).toEqual(
+      ["search-manifest.json", lazy.brain_file, lazy.vocab_file, lazy.offsets_file].sort(),
+    );
+    expect(host.requests.filter((request) => request.file !== "search-manifest.json")).toSatisfy(
+      (requests: Array<{ cache?: string }>) => requests.every((request) => request.cache === "force-cache"),
+    );
+
+    // The background persist is parked, so this search hydrates the in-memory brain.
+    const backend = serveBootSession(session, env);
+    const expected = stripElapsed(full.search(REQUEST));
+    expect(stripElapsed(await backend.search(REQUEST))).toStrictEqual(expected);
+    const hydrated = chunkIds();
+    expect(hydrated.length).toBeGreaterThan(0);
+    expect(liveFile()).toBe("");
+    expect(pool.imported).toEqual([]);
+
+    releaseEstimate();
+    await session.persistence;
+
+    const path = `/dredge/lazy-${lazy.brain_sha256}.db`;
+    expect(pool.imported).toEqual([path]);
+    expect(liveFile()).toBe(pool.fileOf(path));
+    expect(chunkIds()).toEqual(hydrated);
+    // The swap dropped the cached response, so this re-reads the hydrated leaf
+    // blocks from the OPFS copy, without fetching them again.
+    const fetched = host.requests.length;
+    expect(stripElapsed(await backend.search(REQUEST))).toStrictEqual(expected);
+    expect(host.requests).toHaveLength(fetched);
+  });
+
+  it.each([
+    ["the Boot Brain", (site: ReturnType<typeof loadSite>) => site.manifest.lazy!.brain_file],
+    ["the vocabulary", (site: ReturnType<typeof loadSite>) => site.manifest.lazy!.vocab_file],
+    ["the chunk offsets", (site: ReturnType<typeof loadSite>) => site.manifest.lazy!.offsets_file],
+  ])("fails a cold boot whose download of %s fails its hash", async (_label, fileOf) => {
+    const site = loadSite("lazy");
+    const file = fileOf(site);
+    // Served at the Boot Brain's raw size, so it is taken as already decoded.
+    site.files.set(
+      file,
+      new Uint8Array(file === site.manifest.lazy!.brain_file ? site.manifest.lazy!.brain_bytes : 64),
+    );
+    const pool = new MemfsPool(sqlite3);
+    const env = siteBootEnv(sqlite3, siteHost(site), pool);
+    const { status, seen } = recorder();
+
+    await expect(
+      boot(SITE_MANIFEST_URL, false, status, env).catch((error) => {
+        throw new Error(toDredgeError(error).code);
+      }),
+    ).rejects.toThrow("DB_STORAGE_CORRUPT");
+    expect(statuses(seen)).not.toContain("ready");
+    expect(pool.imported).toEqual([]);
+  });
+
+  it("warm boot reopens the grown OPFS Boot Brain without fetching it and serves hydrated chunks locally", async () => {
+    const site = loadSite("lazy");
+    const lazy = site.manifest.lazy!;
+    const pool = new MemfsPool(sqlite3);
+    const coldHost = siteHost(site);
+    const coldEnv = siteBootEnv(sqlite3, coldHost, pool);
+    const cold = await boot(SITE_MANIFEST_URL, false, recorder().status, coldEnv);
+    await cold.persistence;
+    await serveBootSession(cold, coldEnv).search(REQUEST);
+    expect(ranges(coldHost.requests).length).toBeGreaterThan(0);
+    const hydrated = chunkIds();
+
+    // Reload.
+    closeDatabase();
+    resetBootStateForTests();
+    const host = siteHost(site);
+    const env = siteBootEnv(sqlite3, host, pool);
+    const { status, seen } = recorder();
+    const warm = await boot(SITE_MANIFEST_URL, false, status, env);
+
+    expect(warm.fromCache).toBe(true);
+    expect(statuses(seen)).not.toContain("downloading_db");
+    expect(host.requests.map((request) => request.file).sort()).toEqual(
+      ["search-manifest.json", lazy.vocab_file, lazy.offsets_file].sort(),
+    );
+    expect(liveFile()).toBe(pool.fileOf(`/dredge/lazy-${lazy.brain_sha256}.db`));
+    expect(chunkIds()).toEqual(hydrated);
+
+    const backend = serveBootSession(warm, env);
+    expect(stripElapsed(await backend.search(REQUEST))).toStrictEqual(stripElapsed(full.search(REQUEST)));
+    expect(ranges(host.requests)).toEqual([]);
+  });
+
+  it("hydrates in memory for the session when OPFS is unavailable", async () => {
+    const site = loadSite("lazy-split");
+    const lazy = site.manifest.lazy!;
+    const host = siteHost(site);
+    const env = siteBootEnv(sqlite3, host, undefined);
+    const { status, seen } = recorder();
+
+    const session = await boot(SITE_MANIFEST_URL, false, status, env);
+
+    expect(session.persistence).toBeUndefined();
+    expect(statuses(seen)).toContain("ready");
+    expect(host.requests.map((request) => request.file).sort()).toEqual(
+      [
+        "search-manifest.json",
+        lazy.brain_file,
+        lazy.vocab_file,
+        lazy.offsets_file,
+        lazy.fuzzy_buckets!.index_file,
+      ].sort(),
+    );
+    const request: DredgeSearchRequest = { query: "ivory temple", fuzzy: true };
+    const backend = serveBootSession(session, env);
+    expect(stripElapsed(await backend.search(request))).toStrictEqual(stripElapsed(full.search(request)));
+    expect(liveFile()).toBe("");
+    expect(chunkIds().length).toBeGreaterThan(0);
+  });
+
+  it("hydrates in memory for the session when OPFS is over quota", async () => {
+    const site = loadSite("lazy");
+    const pool = new MemfsPool(sqlite3);
+    const env = siteBootEnv(sqlite3, siteHost(site), pool, {
+      estimateStorage: async () => ({ quota: 1, usage: 0 }),
+    });
+    const { status, seen } = recorder();
+
+    const session = await boot(SITE_MANIFEST_URL, false, status, env);
+    await session.persistence;
+
+    expect(pool.imported).toEqual([]);
+    expect(seen.some((event) => /quota/i.test(event.detail ?? ""))).toBe(true);
+    const backend = serveBootSession(session, env);
+    expect(stripElapsed(await backend.search(REQUEST))).toStrictEqual(stripElapsed(full.search(REQUEST)));
+    expect(liveFile()).toBe("");
   });
 });

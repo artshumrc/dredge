@@ -15,7 +15,9 @@ import type {
   DredgeSuggestRequest,
   DredgeSuggestResponse,
 } from "./search";
+import type { DredgeDeliveryPreference } from "./protocol";
 
+export type { DredgeDeliveryPreference } from "./protocol";
 export { normalize, stemVariant, tokenize } from "./tokenize";
 export type { DredgeToken } from "./tokenize";
 
@@ -87,6 +89,12 @@ export interface DredgeClientOptions {
   manifestUrl?: string;
   /** Force re-download/import of the database even if cached in OPFS. */
   reset?: boolean;
+  /**
+   * How to deliver the index. "auto" (the default) takes lazy delivery wherever
+   * the deployment ships it; "full" and "lazy" require that mode and otherwise
+   * fail `init()` with `DELIVERY_UNAVAILABLE`.
+   */
+  delivery?: DredgeDeliveryPreference;
   /** Override worker construction (useful for tests / custom bundlers). */
   workerFactory?: (url: string | URL) => Worker;
 }
@@ -126,6 +134,7 @@ export class DredgeSearchClient {
   private readonly workerUrl: string | URL;
   private readonly manifestUrl: string;
   private readonly reset: boolean;
+  private readonly delivery: DredgeDeliveryPreference;
   private readonly workerFactory?: (url: string | URL) => Worker;
   private worker: Worker | undefined;
   private statusValue: DredgeStatus = "idle";
@@ -139,6 +148,7 @@ export class DredgeSearchClient {
     this.workerUrl = options.workerUrl ?? DEFAULT_WORKER_URL;
     this.manifestUrl = pageUrl(options.manifestUrl ?? DEFAULT_MANIFEST_URL);
     this.reset = options.reset ?? false;
+    this.delivery = options.delivery ?? "auto";
     this.workerFactory = options.workerFactory;
   }
 
@@ -168,7 +178,13 @@ export class DredgeSearchClient {
     this.setStatus("checking_support");
     this.initPromise = new Promise<void>((resolve, reject) => {
       this.pending.set(id, { kind: "init", resolve, reject });
-      worker.postMessage({ type: "init", id, manifestUrl: this.manifestUrl, reset: this.reset });
+      worker.postMessage({
+        type: "init",
+        id,
+        manifestUrl: this.manifestUrl,
+        reset: this.reset,
+        delivery: this.delivery,
+      });
     }).finally(() => {
       this.initPromise = undefined;
     });
@@ -224,7 +240,12 @@ export class DredgeSearchClient {
     const id = this.nextId++;
     return new Promise<boolean>((resolve, reject) => {
       this.pending.set(id, { kind: "cached", resolve, reject });
-      worker.postMessage({ type: "isCached", id, manifestUrl: this.manifestUrl });
+      worker.postMessage({
+        type: "isCached",
+        id,
+        manifestUrl: this.manifestUrl,
+        delivery: this.delivery,
+      });
     });
   }
 

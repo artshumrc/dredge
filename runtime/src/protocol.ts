@@ -2,14 +2,60 @@
 // This intentionally mirrors the generated client protocol shape but adds
 // benchmark-specific messages used only by the harness.
 
+export type DredgeDeliveryPreference = "auto" | "full" | "lazy";
+export type DredgeResolvedDelivery = "full" | "lazy";
+
+export interface LazyManifestSection {
+  pack_format_version: number;
+  brain_file: string;
+  // Of the uncompressed Boot Brain; the other hashes are of the files as served.
+  brain_sha256: string;
+  brain_bytes: number;
+  brain_compressed_bytes: number;
+  brain_compression: string;
+  vocab_file: string;
+  vocab_sha256: string;
+  vocab_mode: "full" | "split";
+  pack_file: string;
+  pack_bytes: number;
+  offsets_file: string;
+  offsets_sha256: string;
+  fts: {
+    segid: number;
+    max_pg: number;
+    blocks_per_chunk: number;
+    chunk_count: number;
+    pack_offset: number;
+    pack_length: number;
+  };
+  fuzzy_buckets?: {
+    index_file: string;
+    index_sha256: string;
+    pack_offset: number;
+    pack_length: number;
+  };
+  store_chunks?: {
+    rows_per_chunk: number;
+    chunk_count: number;
+    columns: string[];
+    offsets_file: string;
+    pack_offset: number;
+    pack_length: number;
+  };
+}
+
+// Version 1 ships only the full database; version 2 ships the lazy artifacts,
+// and the full database too when `delivery` is "hybrid".
 export interface DredgeManifest {
   manifest_version: number;
+  delivery?: "lazy" | "hybrid";
   db_schema_version: number;
-  db_file: string;
-  db_sha256: string;
-  db_bytes: number;
-  db_compressed_bytes: number;
-  db_compression: string;
+  db_file?: string | null;
+  db_sha256?: string | null;
+  db_bytes?: number | null;
+  db_compressed_bytes?: number | null;
+  db_compression?: string | null;
+  lazy?: LazyManifestSection;
   sqlite_page_size: number;
   page_count: number;
   config_hash: string;
@@ -45,7 +91,8 @@ export type DredgeErrorCode =
   | "FILTER_INVALID"
   | "QUERY_INVALID"
   | "RANGE_NOT_SUPPORTED"
-  | "RANGE_FETCH_FAILED";
+  | "RANGE_FETCH_FAILED"
+  | "DELIVERY_UNAVAILABLE";
 
 export interface DredgeError {
   code: DredgeErrorCode | string;
