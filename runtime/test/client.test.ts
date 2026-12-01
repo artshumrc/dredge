@@ -287,3 +287,31 @@ describe("DredgeSearchClient boot", () => {
     await expect(p).resolves.toMatchObject({ total: 3 });
   });
 });
+
+describe("DredgeSearchClient delivery", () => {
+  function postsOf(worker: FakeWorker, type: "init" | "isCached") {
+    return worker.posts.filter((message) => message.type === type);
+  }
+
+  it.each([
+    [undefined, "auto"],
+    ["full", "full"],
+    ["lazy", "lazy"],
+  ] as const)("forwards delivery %s as %s on init and isCached", async (delivery, expected) => {
+    const worker = new FakeWorker();
+    const client = new DredgeSearchClient({
+      workerFactory: () => worker as unknown as Worker,
+      ...(delivery ? { delivery } : {}),
+    });
+
+    void client.isCached();
+    await client.init();
+
+    expect(postsOf(worker, "isCached")).toEqual([
+      expect.objectContaining({ type: "isCached", delivery: expected }),
+    ]);
+    expect(postsOf(worker, "init")).toEqual([
+      expect.objectContaining({ type: "init", delivery: expected }),
+    ]);
+  });
+});

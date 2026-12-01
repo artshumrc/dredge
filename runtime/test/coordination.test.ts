@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { startCoordinatedSession } from "../src/coordination";
 import type {
@@ -11,7 +11,9 @@ import type {
   LockRequestOptions,
   LocalBackend,
 } from "../src/coordination";
-import type { StatusFn } from "../src/db";
+import { closeDatabase, resetBootStateForTests } from "../src/db";
+import type { PoolLike, StatusFn } from "../src/db";
+import { startSession } from "../src/local-backend";
 import { DredgeQueryError } from "../src/search";
 import type {
   DredgeSearchRequest,
@@ -20,6 +22,17 @@ import type {
   DredgeSuggestResponse,
 } from "../src/search";
 import type { DredgeStatus } from "../src/protocol";
+import type { Site, SiteHost } from "./lazy-site";
+import {
+  MANIFEST_URL,
+  MemfsPool,
+  loadSite,
+  loadSqlite,
+  openFullReference,
+  siteBootEnv,
+  siteHost,
+  stripElapsed,
+} from "./lazy-site";
 
 // Ticket 15 (multi-tab leader election) exercised through the CoordinationEnv
 // seam: two tabs share a fake Web Locks manager and a fake BroadcastChannel hub.
@@ -480,5 +493,154 @@ describe("multi-tab leader election (CoordinationEnv seam)", () => {
     expect(tab.controls.backend.searches).toEqual([{ query: "q" }]);
 
     session.destroy();
+  });
+});
+
+// Tabs that boot a compiled lazy-delivery site for real. They share one
+// in-process database module, which only the leader ever opens, as only the
+// leader's worker does.
+describe("lazy delivery across tabs (CoordinationEnv seam, real boot)", () => {
+  let sqlite3: any;
+  const full = openFullReference();
+  const REQUEST: DredgeSearchRequest = { query: "alabaster basalt temple", limit: 50 };
+  const OTHER: DredgeSearchRequest = { query: "cartouche limestone", includeFacets: true };
+
+  beforeAll(async () => {
+    sqlite3 = await loadSqlite();
+  });
+
+  beforeEach(() => {
+    closeDatabase();
+    resetBootStateForTests();
+  });
+
+  interface LazyTab {
+    start: () => Promise<CoordinatedSession>;
+    host: SiteHost;
+    statuses: DredgeStatus[];
+  }
+
+  function lazyTab(
+    hub: FakeChannelHub,
+    locks: FakeLockManager,
+    label: string,
+    site: Site,
+    pool: PoolLike | undefined,
+    options: { ignoreRange?: boolean } = {},
+  ): LazyTab {
+    const host = siteHost(site, options);
+    const statuses: DredgeStatus[] = [];
+    const scheduler = new FakeScheduler();
+    let seq = 0;
+    return {
+      host,
+      statuses,
+      start: () =>
+        startSession({
+          manifestUrl: MANIFEST_URL,
+          reset: false,
+          delivery: "auto",
+          status: (status) => statuses.push(status),
+          bootEnv: siteBootEnv(sqlite3, host, pool),
+          coordinationEnv: {
+            locks,
+            createChannel: () => hub.create(),
+            scheduleTimeout: scheduler.schedule,
+            newId: () => `${label}-${(seq += 1)}`,
+          },
+        }),
+    };
+  }
+
+  const files = (host: SiteHost) => host.requests.map((request) => request.file);
+  const ranges = (host: SiteHost) => host.requests.filter((request) => request.range);
+
+  it("relays a follower's searches to the lazy leader, then promotes it onto the persisted Boot Brain", async () => {
+    const site = loadSite("lazy");
+    const lazy = site.manifest.lazy!;
+    const pool = new MemfsPool(sqlite3);
+    const hub = new FakeChannelHub();
+    const locks = new FakeLockManager();
+    const tabA = lazyTab(hub, locks, "A", site, pool);
+    const tabB = lazyTab(hub, locks, "B", site, pool);
+
+    const leader = await tabA.start();
+    const follower = await tabB.start();
+    expect(leader.role).toBe("leader");
+    expect(follower.role).toBe("follower");
+
+    const expected = stripElapsed(full.search(REQUEST));
+    expect(stripElapsed(await follower.search(REQUEST))).toStrictEqual(expected);
+    // Only the leader fetched the Boot Brain and the Range chunks.
+    expect(files(tabB.host)).toEqual(["search-manifest.json"]);
+    expect(files(tabA.host)).toContain(lazy.brain_file);
+    expect(ranges(tabA.host).length).toBeGreaterThan(0);
+    await vi.waitFor(() => expect(pool.imported).toEqual([`/dredge/lazy-${lazy.brain_sha256}.db`]));
+
+    // The leader's tab closes, and its worker with it.
+    leader.destroy();
+    closeDatabase();
+    await vi.waitFor(() => expect(follower.role).toBe("leader"));
+    const promoted = await vi.waitFor(() => follower.search(REQUEST));
+
+    expect(stripElapsed(promoted)).toStrictEqual(expected);
+    expect(files(tabB.host)).not.toContain(lazy.brain_file);
+    expect(files(tabB.host)).toContain(lazy.vocab_file);
+    expect(ranges(tabB.host)).toEqual([]);
+
+    follower.destroy();
+  });
+
+  it("falls back once to full delivery for a hybrid leader's own and relayed queries when Range is refused", async () => {
+    const site = loadSite("hybrid");
+    const hub = new FakeChannelHub();
+    const locks = new FakeLockManager();
+    const tabA = lazyTab(hub, locks, "A", site, undefined, { ignoreRange: true });
+    const tabB = lazyTab(hub, locks, "B", site, undefined, { ignoreRange: true });
+
+    const leader = await tabA.start();
+    const follower = await tabB.start();
+    expect(files(tabA.host)).not.toContain(site.manifest.db_file);
+    const leaderStatuses = tabA.statuses.length;
+
+    const [own, relayed] = await Promise.all([leader.search(REQUEST), follower.search(OTHER)]);
+
+    expect(stripElapsed(own)).toStrictEqual(stripElapsed(full.search(REQUEST)));
+    expect(stripElapsed(relayed)).toStrictEqual(stripElapsed(full.search(OTHER)));
+    expect(files(tabA.host).filter((file) => file === site.manifest.db_file)).toHaveLength(1);
+    expect(files(tabB.host)).toEqual(["search-manifest.json"]);
+    // The client stays ready through the switch.
+    expect(tabA.statuses).toHaveLength(leaderStatuses);
+
+    // Full delivery now serves everything, with no further Range requests.
+    const refused = ranges(tabA.host).length;
+    const suggestion = { term: "st", kind: "completion" as const, context: { query: "cartouche" } };
+    expect(stripElapsed(await follower.suggest(suggestion))).toStrictEqual(
+      stripElapsed(full.suggest(suggestion)),
+    );
+    expect(ranges(tabA.host)).toHaveLength(refused);
+    expect(files(tabA.host).filter((file) => file === site.manifest.db_file)).toHaveLength(1);
+
+    leader.destroy();
+    follower.destroy();
+  });
+
+  it("rejects with RANGE_NOT_SUPPORTED on a lazy-only site when Range is refused", async () => {
+    const site = loadSite("lazy");
+    const hub = new FakeChannelHub();
+    const locks = new FakeLockManager();
+    const tabA = lazyTab(hub, locks, "A", site, undefined, { ignoreRange: true });
+    const tabB = lazyTab(hub, locks, "B", site, undefined, { ignoreRange: true });
+
+    const leader = await tabA.start();
+    const follower = await tabB.start();
+
+    await expect(leader.search(REQUEST)).rejects.toMatchObject({ code: "RANGE_NOT_SUPPORTED" });
+    await expect(follower.search(OTHER)).rejects.toMatchObject({ code: "RANGE_NOT_SUPPORTED" });
+    // No second boot was attempted.
+    expect(files(tabA.host).filter((file) => file === "search-manifest.json")).toHaveLength(2);
+
+    leader.destroy();
+    follower.destroy();
   });
 });

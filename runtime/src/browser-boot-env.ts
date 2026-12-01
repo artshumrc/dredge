@@ -81,12 +81,12 @@ export const browserBootEnv: BootEnv = {
     }
     return Promise.resolve(undefined);
   },
-  async hasPersisted(path, sha256) {
+  async hasPersisted(path, coordinationKey) {
     // A leader for this database means another tab already serves it, so a
     // search here relays to it and downloads nothing.
     const locks = (navigator as unknown as { locks?: LockManager }).locks;
     const held = await locks?.query().catch(() => undefined);
-    if (held?.held?.some((lock) => lock.name === lockName(sha256))) {
+    if (held?.held?.some((lock) => lock.name === lockName(coordinationKey))) {
       return true;
     }
     if (!canUseSyncAccessHandles()) {
