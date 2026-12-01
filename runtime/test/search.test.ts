@@ -20,9 +20,19 @@ import type {
   DredgeHit,
   DredgeSearchRequest,
   DredgeSearchResponse,
+  DredgeSuggestRequest,
+  ExpandedTerm,
   SchemaInfo,
 } from "../src/search";
-import { createSearchSession, introspectSchema, search, suggest } from "../src/search";
+import {
+  collectQueryExpansionTerms,
+  collectSuggestExpansionTerms,
+  createSearchSession,
+  introspectSchema,
+  search,
+  suggest,
+} from "../src/search";
+import { tokenize } from "../src/tokenize";
 import { makeNodeSqliteExec } from "./node-sqlite-exec";
 
 const fixtureRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "test-fixtures");
@@ -2438,6 +2448,136 @@ describe("suggestions from the index vocabulary", () => {
       expect(suggest(exec, { term: "st", kind: "completion", context: {} }).suggestions).toEqual(
         suggest(exec, { term: "st", kind: "completion" }).suggestions,
       );
+    });
+  });
+});
+
+// A lazily delivered index hydrates exactly the terms a request will read before
+// running it, so the expansion must name every term FTS5 is handed — widened
+// forms, the right side of an exclusion, the proximity probes — and no other.
+describe("query and suggestion term expansion", () => {
+  const terms = (expanded: ExpandedTerm[]): string[] =>
+    expanded.map(({ term, prefix }) => (prefix ? `${term}*` : term)).sort();
+
+  // What FTS5 reads from the expressions it was bound: each quoted string's
+  // index terms, the last of them a prefix where the string is starred.
+  const boundTerms = (expressions: string[]): string[] => [
+    ...new Set(
+      expressions.flatMap((expression) =>
+        [...expression.matchAll(/"((?:[^"]|"")*)"(\*)?/g)].flatMap(([, quoted, star]) => {
+          const tokens = tokenize(quoted).map((token) => token.term);
+          return tokens.map((term, index) =>
+            star && index === tokens.length - 1 ? `${term}*` : term,
+          );
+        }),
+      ),
+    ),
+  ].sort();
+
+  // Every string bound to a `documents_fts MATCH` statement while `run` runs.
+  const matchBinds = (exec: Exec, run: (recording: Exec) => void): string[] => {
+    const bound: string[] = [];
+    run((sql, bind) => {
+      if (/documents_fts\s+MATCH/i.test(sql)) {
+        bound.push(...(bind ?? []).filter((value): value is string => typeof value === "string"));
+      }
+      return exec(sql, bind);
+    });
+    return bound;
+  };
+
+  const cases: Array<[string, Partial<DredgeSearchRequest>, string[]]> = [
+    // The last word is the one still being typed; the proximity phrase reads it whole.
+    ["stone temple", {}, ["stone", "temple", "temple*"]],
+    // A Variant Group widens every form alike, prefix included.
+    ["photographs", {}, ["photograph*", "photographed*", "photographs*"]],
+    ["cartouchr limestone", {}, ["cartouche", "cartouchr", "limestone", "limestone*"]],
+    ["cartouchr limestone", { correct: false }, ["cartouchr", "limestone", "limestone*"]],
+    ["colonnade", { fuzzy: true }, ["colonnadc*", "colonnade*"]],
+    ["colonnade", {}, ["colonnade*"]],
+    ['"colonnade fronts"', { fuzzy: true }, ["colonnade", "fronts"]],
+    ["near(stone temple)", {}, ["stone", "temple*"]],
+    ["uid50", {}, ["50*", "uid*", "uid50*"]],
+    // FTS5 reads an excluded term to remove its pages, widened through its
+    // Variant Group but never corrected or fuzzed.
+    [
+      "court -photographs stone",
+      {},
+      ["court", "photograph", "photographed", "photographs", "stone", "stone*"],
+    ],
+    ["eastern court -colonnade", { fuzzy: true }, ["colonnade*", "court", "eastern"]],
+    ["title:photographs", {}, ["photographs*"]],
+    ["", {}, []],
+  ];
+
+  it("expands each query shape to the terms FTS5 reads", () => {
+    withFixture((exec, schema) => {
+      for (const [query, request, expected] of cases) {
+        expect(terms(collectQueryExpansionTerms(exec, schema, { query, ...request })), query).toEqual(
+          expected,
+        );
+      }
+    });
+  });
+
+  it("names every term a search hands FTS5, and no other", () => {
+    withFixture((exec, schema) => {
+      for (const [query, request] of cases) {
+        const full = { query, ...request };
+        const bound = matchBinds(exec, (recording) => search(recording, schema, full));
+        expect(terms(collectQueryExpansionTerms(exec, schema, full)), query).toEqual(
+          boundTerms(bound),
+        );
+      }
+    });
+  });
+
+  it("expands nothing for a suggestion without a Suggestion Context", () => {
+    withFixture((exec, schema) => {
+      for (const request of [
+        { term: "st", kind: "completion" },
+        { term: "st", kind: "completion", context: {} },
+        { term: "st", kind: "completion", context: { query: "  " } },
+        { term: "stane", kind: "correction" },
+      ] satisfies DredgeSuggestRequest[]) {
+        expect(collectSuggestExpansionTerms(exec, schema, request)).toEqual([]);
+      }
+    });
+  });
+
+  it("expands a Suggestion Context with every candidate verified against it", () => {
+    withFixture((exec, schema) => {
+      const completion: DredgeSuggestRequest = {
+        term: "st",
+        kind: "completion",
+        context: { query: "cartouche" },
+      };
+      const correction: DredgeSuggestRequest = {
+        term: "stane",
+        kind: "correction",
+        context: { query: "mask" },
+      };
+
+      // Candidates the context later rules out are still read to rule them out.
+      expect(terms(collectSuggestExpansionTerms(exec, schema, completion))).toEqual([
+        "cartouche",
+        "stages",
+        "statue",
+        "stela",
+        "stone",
+        "storeroom",
+      ]);
+      expect(terms(collectSuggestExpansionTerms(exec, schema, correction))).toEqual([
+        "mask",
+        "statue",
+        "stone",
+      ]);
+      for (const request of [completion, correction]) {
+        const bound = matchBinds(exec, (recording) => suggest(recording, request));
+        expect(terms(collectSuggestExpansionTerms(exec, schema, request))).toEqual(
+          boundTerms(bound),
+        );
+      }
     });
   });
 });

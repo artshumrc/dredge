@@ -12,6 +12,7 @@ import type {
   LocalBackend,
 } from "../src/coordination";
 import type { StatusFn } from "../src/db";
+import { DredgeQueryError } from "../src/search";
 import type {
   DredgeSearchRequest,
   DredgeSearchResponse,
@@ -102,8 +103,8 @@ class FakeLockManager implements LockManagerLike {
 }
 
 // --- Fake BroadcastChannel hub ------------------------------------------------
-// Delivers each message to every OTHER open channel on the hub (never to the
-// sender), synchronously — matching BroadcastChannel semantics.
+// Delivers a structured clone of each message to every OTHER open channel on the
+// hub (never to the sender), synchronously — matching BroadcastChannel semantics.
 
 class FakeChannelHub {
   private readonly channels = new Set<FakeChannel>();
@@ -134,7 +135,7 @@ class FakeChannel implements BroadcastChannelLike {
   constructor(private readonly hub: FakeChannelHub) {}
 
   postMessage(message: unknown): void {
-    this.hub.broadcast(this, message);
+    this.hub.broadcast(this, structuredClone(message));
   }
 
   addEventListener(_type: "message", listener: (event: { data: unknown }) => void): void {
@@ -186,27 +187,42 @@ class FakeScheduler {
 
 // --- Fake local backend -------------------------------------------------------
 
+// A `delayed` backend answers a macrotask later, as one awaiting a network fetch
+// would. Either kind refuses the input "fail".
 class FakeBackend implements LocalBackend {
   readonly searches: DredgeSearchRequest[] = [];
   readonly suggestions: DredgeSuggestRequest[] = [];
 
-  constructor(readonly label: string) {}
+  constructor(
+    readonly label: string,
+    private readonly delayed = false,
+  ) {}
 
-  search(request: DredgeSearchRequest): DredgeSearchResponse {
+  search(request: DredgeSearchRequest): DredgeSearchResponse | Promise<DredgeSearchResponse> {
     this.searches.push(request);
-    return {
+    return this.answer(request.query, () => ({
       total: 1,
       hits: [{ url: `${this.label}:${request.query ?? ""}` }],
       elapsedMs: 1,
-    };
+    }));
   }
 
-  suggest(request: DredgeSuggestRequest): DredgeSuggestResponse {
+  suggest(request: DredgeSuggestRequest): DredgeSuggestResponse | Promise<DredgeSuggestResponse> {
     this.suggestions.push(request);
-    return {
+    return this.answer(request.term, () => ({
       suggestions: [{ term: `${this.label}:${request.term}`, documentFrequency: 1, distance: 1 }],
       elapsedMs: 1,
+    }));
+  }
+
+  private answer<T>(input: string | undefined, respond: () => T): T | Promise<T> {
+    const settle = () => {
+      if (input === "fail") {
+        throw new DredgeQueryError("QUERY_INVALID", `${this.label} refused the request.`);
+      }
+      return respond();
     };
+    return this.delayed ? flush().then(settle) : settle();
   }
 }
 
@@ -229,9 +245,9 @@ function makeTab(
   hub: FakeChannelHub | undefined,
   locks: FakeLockManager | undefined,
   label: string,
-  options: { bootStatus?: DredgeStatus; relayTimeoutMs?: number } = {},
+  options: { bootStatus?: DredgeStatus; relayTimeoutMs?: number; delayed?: boolean } = {},
 ): { start: () => Promise<CoordinatedSession>; controls: TabControls } {
-  const backend = new FakeBackend(label);
+  const backend = new FakeBackend(label, options.delayed);
   const scheduler = new FakeScheduler();
   const statuses: DredgeStatus[] = [];
   const controls: TabControls = {
@@ -319,6 +335,45 @@ describe("multi-tab leader election (CoordinationEnv seam)", () => {
     const suggested = await follower.suggest({ term: "helo", kind: "correction" });
     expect(suggested.suggestions[0].term).toBe("A:helo");
     expect(tabA.controls.backend.suggestions).toEqual([{ term: "helo", kind: "correction" }]);
+
+    leader.destroy();
+    follower.destroy();
+  });
+
+  it("awaits an asynchronous backend for local and relayed requests, refusals included", async () => {
+    const hub = new FakeChannelHub();
+    const locks = new FakeLockManager();
+    const tabA = makeTab(hub, locks, "A", { delayed: true });
+    const tabB = makeTab(hub, locks, "B", { delayed: true });
+
+    const leader = await tabA.start();
+    const follower = await tabB.start();
+    expect(follower.role).toBe("follower");
+
+    expect((await leader.search({ query: "here" })).hits[0].url).toBe("A:here");
+    expect((await leader.suggest({ term: "helo", kind: "correction" })).suggestions[0].term).toBe(
+      "A:helo",
+    );
+    await expect(leader.search({ query: "fail" })).rejects.toMatchObject({
+      code: "QUERY_INVALID",
+    });
+
+    const [relayed, suggested, refused, refusedSuggestion] = await Promise.allSettled([
+      follower.search({ query: "there" }),
+      follower.suggest({ term: "thre", kind: "correction" }),
+      follower.search({ query: "fail" }),
+      follower.suggest({ term: "fail", kind: "completion" }),
+    ]);
+    expect(relayed).toMatchObject({ status: "fulfilled", value: { hits: [{ url: "A:there" }] } });
+    expect(suggested).toMatchObject({
+      status: "fulfilled",
+      value: { suggestions: [{ term: "A:thre" }] },
+    });
+    for (const outcome of [refused, refusedSuggestion]) {
+      expect(outcome).toMatchObject({ status: "rejected", reason: { code: "QUERY_INVALID" } });
+    }
+    expect(tabB.controls.backend.searches).toEqual([]);
+    expect(tabB.controls.scheduler.size).toBe(0);
 
     leader.destroy();
     follower.destroy();
