@@ -15,10 +15,10 @@ import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field as dataclass_field
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import date
 from pathlib import Path, PurePosixPath
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, Literal, TextIO
 from urllib.parse import urljoin
 
 from selectolax.parser import HTMLParser
@@ -27,8 +27,12 @@ import brotli
 
 from .progress import CompileProgress
 
+if TYPE_CHECKING:
+    from .lazy import LazyArtifacts
+
 DB_SCHEMA_VERSION = 4
 MANIFEST_VERSION = 1
+LAZY_MANIFEST_VERSION = 2
 # Oldest Runtime that can read what this compiler emits. Bump only when a
 # format change actually breaks older Runtimes, not on every release.
 RUNTIME_MIN_VERSION = "0.5.0"
@@ -104,6 +108,7 @@ TOP_LEVEL_KEYS = {
     "synonym_groups",
     "suppressed_variants",
     "index",
+    "delivery",
 }
 # Keys that describe HTML extraction, refused for record input.
 HTML_ONLY_KEYS = (
@@ -117,6 +122,9 @@ HTML_ONLY_KEYS = (
 SOURCE_TYPES = {"html", "jsonl"}
 RECORD_KEYS = {"id", "url", "fields", "facets", "sort", "store"}
 INDEX_KEYS = {"positions"}
+DELIVERY_KEYS = {"mode", "vocab", "chunk_blocks", "lazy_store", "encode_string_facets"}
+DELIVERY_MODES = ("full", "lazy", "hybrid")
+VOCAB_MODES = ("full", "split")
 SELECTOR_KEYS = {"title", "body", "description"}
 FACET_KEYS = {"type", "source", "required"}
 CLIENT_KEYS = {"out", "worker_url"}
@@ -344,6 +352,15 @@ class RecencyBoostConfig:
 
 
 @dataclass(frozen=True)
+class DeliveryConfig:
+    mode: Literal["full", "lazy", "hybrid"] = "full"
+    vocab: Literal["full", "split"] = "full"
+    chunk_blocks: int = 4
+    lazy_store: bool = False
+    encode_string_facets: bool = False
+
+
+@dataclass(frozen=True)
 class DredgeConfig:
     path: Path
     raw: dict[str, Any]
@@ -372,6 +389,7 @@ class DredgeConfig:
     records_path: Path | None = None
     # False builds the index without word positions (FTS5 ``detail=column``).
     positions: bool = True
+    delivery: DeliveryConfig = DeliveryConfig()
 
     @property
     def facet_map(self) -> dict[str, FacetConfig]:
@@ -440,7 +458,8 @@ class ExtractedDocument:
 @dataclass(frozen=True)
 class CompileResult:
     db_path: Path
-    compressed_db_path: Path
+    # None for lazy delivery, which ships the Boot Brain instead.
+    compressed_db_path: Path | None
     manifest_path: Path
     manifest: dict[str, Any]
     page_count: int
@@ -491,11 +510,11 @@ class _MetricsRecorder:
         skipped_count: int,
         warning_count: int,
         db_path: Path,
-        compressed_db_path: Path,
+        compressed_db_path: Path | None,
         manifest_path: Path,
         db_sha256: str,
         db_bytes: int,
-        db_compressed_bytes: int,
+        db_compressed_bytes: int | None,
         payload_report: dict[str, Any],
     ) -> dict[str, Any]:
         ingest_rate = (
@@ -530,13 +549,19 @@ class _MetricsRecorder:
             },
             "database": {
                 "path": str(db_path),
-                "compressed_path": str(compressed_db_path),
+                "compressed_path": str(compressed_db_path)
+                if compressed_db_path is not None
+                else None,
                 "manifest_path": str(manifest_path),
-                "db_file": compressed_db_path.name,
+                "db_file": compressed_db_path.name
+                if compressed_db_path is not None
+                else None,
                 "db_sha256": db_sha256,
                 "db_bytes": db_bytes,
                 "db_compressed_bytes": db_compressed_bytes,
-                "db_compression": DB_COMPRESSION,
+                "db_compression": DB_COMPRESSION
+                if compressed_db_path is not None
+                else None,
             },
             "payload_report": payload_report,
         }
@@ -681,6 +706,7 @@ def load_config(config_path: Path) -> DredgeConfig:
     synonym_groups = _load_synonym_groups(raw)
     suppressed_variants = _load_suppressed_variants(raw)
     positions = _load_index_positions(raw)
+    delivery = _load_delivery(raw)
 
     effective_config = {
         "$schema": raw.get("$schema"),
@@ -763,6 +789,7 @@ def load_config(config_path: Path) -> DredgeConfig:
         config_hash=config_hash,
         records_path=records_path,
         positions=positions,
+        delivery=delivery,
     )
 
 
@@ -816,6 +843,47 @@ def _load_index_positions(raw: dict[str, Any]) -> bool:
             "CONFIG_INVALID", f"unknown key(s) on index: {', '.join(unknown)}"
         )
     return _optional_bool(value, "positions", True)
+
+
+def _load_delivery(raw: dict[str, Any]) -> DeliveryConfig:
+    value = raw.get("delivery", {})
+    if not isinstance(value, dict):
+        raise BuildError("CONFIG_INVALID", "delivery must be an object")
+    unknown = sorted(set(value) - DELIVERY_KEYS)
+    if unknown:
+        raise BuildError(
+            "CONFIG_INVALID", f"unknown key(s) on delivery: {', '.join(unknown)}"
+        )
+    defaults = DeliveryConfig()
+    mode = value.get("mode", defaults.mode)
+    if mode not in DELIVERY_MODES:
+        raise BuildError(
+            "CONFIG_INVALID",
+            f"delivery.mode must be one of {', '.join(DELIVERY_MODES)}, got {mode!r}",
+        )
+    vocab = value.get("vocab", defaults.vocab)
+    if vocab not in VOCAB_MODES:
+        raise BuildError(
+            "CONFIG_INVALID",
+            f"delivery.vocab must be one of {', '.join(VOCAB_MODES)}, got {vocab!r}",
+        )
+    chunk_blocks = value.get("chunk_blocks", defaults.chunk_blocks)
+    # A chunk records its block count as a uint16.
+    if (
+        isinstance(chunk_blocks, bool)
+        or not isinstance(chunk_blocks, int)
+        or not 1 <= chunk_blocks <= 0xFFFF
+    ):
+        raise BuildError(
+            "CONFIG_INVALID",
+            f"delivery.chunk_blocks must be an integer from 1 to 65535, got {chunk_blocks!r}",
+        )
+    for key in ("lazy_store", "encode_string_facets"):
+        if _optional_bool(value, key, False):
+            raise BuildError(
+                "CONFIG_INVALID", f"delivery.{key} is not yet implemented"
+            )
+    return DeliveryConfig(mode=mode, vocab=vocab, chunk_blocks=chunk_blocks)
 
 
 def check_sqlite_capabilities() -> None:
@@ -930,11 +998,16 @@ def compile_site(
     jobs: int | None = None,
     runtime_assets: bool = True,
     precompress_assets: bool = False,
+    delivery_mode: str | None = None,
 ) -> CompileResult:
     if not BROTLI_MIN_QUALITY <= brotli_quality <= BROTLI_MAX_QUALITY:
         raise ValueError(
             f"brotli_quality must be between {BROTLI_MIN_QUALITY} and "
             f"{BROTLI_MAX_QUALITY}; got {brotli_quality}"
+        )
+    if delivery_mode is not None and delivery_mode not in DELIVERY_MODES:
+        raise ValueError(
+            f"delivery_mode must be one of {', '.join(DELIVERY_MODES)}; got {delivery_mode!r}"
         )
     ui = CompileProgress(progress_stream)
     with ui.activate():
@@ -948,6 +1021,7 @@ def compile_site(
             jobs=jobs,
             runtime_assets=runtime_assets,
             precompress_assets=precompress_assets,
+            delivery_mode=delivery_mode,
         )
 
 
@@ -962,11 +1036,17 @@ def _compile_site(
     jobs: int | None,
     runtime_assets: bool,
     precompress_assets: bool,
+    delivery_mode: str | None,
 ) -> CompileResult:
     metrics = _MetricsRecorder(config_path)
     with metrics.phase("validation"):
         ui.set_phase("validation")
         config = validate_config(config_path)
+        if delivery_mode is not None:
+            config = replace(
+                config, delivery=replace(config.delivery, mode=delivery_mode)
+            )
+    delivery = config.delivery
     with metrics.phase("discovery"):
         ui.set_phase("discovery")
         if config.records_path is None:
@@ -1120,40 +1200,70 @@ def _compile_site(
             uncompressed_file = f"search.{db_sha256}.db"
             db_path = config.output_dir / uncompressed_file
             compact_db_path.replace(db_path)
+        db_bytes = db_path.stat().st_size
+
+        lazy = None
+        if delivery.mode != "full":
+            from .lazy import build_lazy_artifacts
+
+            with metrics.phase("lazy_packaging"):
+                ui.set_phase("lazy_packaging")
+                lazy = build_lazy_artifacts(
+                    db_path,
+                    config.output_dir,
+                    temp_dir,
+                    vocab_mode=delivery.vocab,
+                    chunk_blocks=delivery.chunk_blocks,
+                    quality=brotli_quality,
+                )
 
         with metrics.phase("post_build_checks"):
             ui.set_phase("post_build_checks")
             payload_report = _run_post_build_checks(
-                db_path, config, smoke_token, smoke_filter, warnings
+                db_path, config, smoke_token, smoke_filter, warnings, lazy
             )
 
-        with metrics.phase("compression"):
-            ui.set_phase("compression")
-            compressed_db_path = config.output_dir / db_file
-            db_bytes = db_path.stat().st_size
-            compress_advance = ui.begin_compression(db_bytes)
-            db_compressed_bytes = _brotli_compress_file(
-                db_path,
-                compressed_db_path,
-                quality=brotli_quality,
-                on_chunk=compress_advance,
-            )
+        compressed_db_path = None
+        db_compressed_bytes = None
+        if delivery.mode != "lazy":
+            with metrics.phase("compression"):
+                ui.set_phase("compression")
+                compressed_db_path = config.output_dir / db_file
+                compress_advance = ui.begin_compression(db_bytes)
+                db_compressed_bytes = _brotli_compress_file(
+                    db_path,
+                    compressed_db_path,
+                    quality=brotli_quality,
+                    on_chunk=compress_advance,
+                )
 
         with metrics.phase("manifest_write"):
             ui.set_phase("manifest_write")
+            database_fields = (
+                {
+                    "db_file": db_file,
+                    "db_sha256": db_sha256,
+                    "db_bytes": db_bytes,
+                    "db_compressed_bytes": db_compressed_bytes,
+                    "db_compression": DB_COMPRESSION,
+                }
+                if compressed_db_path is not None
+                else {}
+            )
             manifest = {
-                "manifest_version": MANIFEST_VERSION,
+                "manifest_version": MANIFEST_VERSION
+                if lazy is None
+                else LAZY_MANIFEST_VERSION,
                 "db_schema_version": DB_SCHEMA_VERSION,
-                "db_file": db_file,
-                "db_sha256": db_sha256,
-                "db_bytes": db_bytes,
-                "db_compressed_bytes": db_compressed_bytes,
-                "db_compression": DB_COMPRESSION,
+                **database_fields,
                 "sqlite_page_size": SQLITE_PAGE_SIZE,
                 "page_count": total,
                 "config_hash": config.config_hash,
                 "runtime_min_version": RUNTIME_MIN_VERSION,
             }
+            if lazy is not None:
+                manifest["delivery"] = delivery.mode
+                manifest["lazy"] = lazy.section
             manifest_path = config.output_dir / "search-manifest.json"
             manifest_path.write_text(
                 json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -1181,7 +1291,7 @@ def _compile_site(
             compressed_db_path=compressed_db_path,
             manifest_path=manifest_path,
             db_sha256=db_sha256,
-            db_bytes=manifest["db_bytes"],
+            db_bytes=db_bytes,
             db_compressed_bytes=db_compressed_bytes,
             payload_report=payload_report,
         )
@@ -2783,6 +2893,36 @@ def format_payload_report(report: dict[str, Any]) -> str:
             f"    {column['name']:<28} {_format_bytes(column['total_bytes']):>12} "
             f"{column['distinct_count']:>10,} distinct"
         )
+
+    lazy = report.get("lazy")
+    if lazy is not None:
+        lines.append(
+            f"  lazy delivery ({lazy['delivery']}, vocab {lazy['vocab_mode']}, "
+            f"{lazy['blocks_per_chunk']} blocks per chunk):"
+        )
+        lines.append(
+            f"    {'boot brain':<28} {_format_bytes(lazy['brain_compressed_bytes']):>12} "
+            f"({_format_bytes(lazy['brain_bytes'])} uncompressed)"
+        )
+        lines.append(
+            f"    {'vocabulary':<28} {_format_bytes(lazy['vocab_bytes']):>12} "
+            f"{lazy['vocab_terms']:>10,} terms"
+        )
+        lines.append(f"    {'chunk offsets':<28} {_format_bytes(lazy['offsets_bytes']):>12}")
+        if lazy["fuzzy_index_bytes"] is not None:
+            lines.append(
+                f"    {'fuzzy index':<28} {_format_bytes(lazy['fuzzy_index_bytes']):>12}"
+            )
+        lines.append(f"    {'boot download':<28} {_format_bytes(lazy['boot_bytes']):>12}")
+        lines.append(
+            f"    {'pack artifact':<28} {_format_bytes(lazy['pack_bytes']):>12} "
+            f"{lazy['chunk_count']:>10,} chunks"
+        )
+        if lazy["fuzzy_bucket_bytes"] is not None:
+            lines.append(
+                f"    {'fuzzy buckets':<28} {_format_bytes(lazy['fuzzy_bucket_bytes']):>12} "
+                f"{lazy['fuzzy_terms']:>10,} terms"
+            )
     return "\n".join(lines)
 
 
@@ -2792,6 +2932,7 @@ def _run_post_build_checks(
     smoke_token: str | None,
     smoke_filter: tuple[str, str, str | int | float] | None,
     warnings: _WarningCollector,
+    lazy: LazyArtifacts | None = None,
 ) -> dict[str, Any]:
     connection = sqlite3.connect(f"file:{db_path}?mode=ro&immutable=1", uri=True)
     try:
@@ -2803,7 +2944,58 @@ def _run_post_build_checks(
             )
         _run_smoke_queries(connection, smoke_token, smoke_filter)
         _verify_query_plans(connection, config)
-        return _build_payload_report(connection, config, warnings)
+        if lazy is not None and smoke_token is not None:
+            _run_lazy_smoke_query(connection, lazy, smoke_token)
+        return _build_payload_report(connection, config, warnings, lazy)
+    finally:
+        connection.close()
+
+
+def _run_lazy_smoke_query(
+    connection: sqlite3.Connection, lazy: LazyArtifacts, smoke_token: str
+) -> None:
+    """Hydrate the smoke token's chunks into a Boot Brain copy and match the full DB."""
+    from .lazy import hydrate_terms
+
+    sql = (
+        "SELECT rowid, bm25(documents_fts) FROM documents_fts "
+        "WHERE documents_fts MATCH ? ORDER BY rowid"
+    )
+    expected = connection.execute(sql, (smoke_token,)).fetchall()
+    hydrated_path = lazy.brain_path.with_name("hydrated.db")
+    shutil.copyfile(lazy.brain_path, hydrated_path)
+    brain = sqlite3.connect(hydrated_path)
+    try:
+        hydrate_terms(brain, _fts_terms(smoke_token), lazy)
+        actual = brain.execute(sql, (smoke_token,)).fetchall()
+    except sqlite3.DatabaseError as error:
+        raise BuildError(
+            "SMOKE_QUERY_FAILED",
+            f"lazy smoke query for {smoke_token!r} failed on the hydrated Boot Brain: {error}",
+        ) from error
+    finally:
+        brain.close()
+        hydrated_path.unlink(missing_ok=True)
+    if actual != expected:
+        raise BuildError(
+            "SMOKE_QUERY_FAILED",
+            f"lazy smoke query for {smoke_token!r} returned {len(actual)} rows on the "
+            f"hydrated Boot Brain; the full database returned {len(expected)}",
+        )
+
+
+def _fts_terms(text: str) -> list[str]:
+    """The index terms the full-text tokenizer makes of ``text``."""
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute(
+            f"CREATE VIRTUAL TABLE terms USING fts5(text, tokenize='{FTS_TOKENIZER}')"
+        )
+        connection.execute("INSERT INTO terms (text) VALUES (?)", (text,))
+        connection.execute(
+            "CREATE VIRTUAL TABLE temp.terms_vocab USING fts5vocab('main', 'terms', 'row')"
+        )
+        return [row[0] for row in connection.execute("SELECT term FROM temp.terms_vocab")]
     finally:
         connection.close()
 
@@ -2812,6 +3004,7 @@ def _build_payload_report(
     connection: sqlite3.Connection,
     config: DredgeConfig,
     warnings: _WarningCollector,
+    lazy: LazyArtifacts | None = None,
 ) -> dict[str, Any]:
     """Summarize where the shipped database's bytes went and flag config smells.
 
@@ -2824,7 +3017,7 @@ def _build_payload_report(
     row_count = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
     columns = _payload_column_stats(connection, row_count)
     _emit_payload_warnings(connection, config, columns, row_count, warnings)
-    return {
+    report = {
         "dbstat_available": dbstat_available,
         "total_bytes": total_bytes,
         "row_count": row_count,
@@ -2832,6 +3025,38 @@ def _build_payload_report(
         "columns": columns,
         "term_variants": _payload_term_variant_stats(connection, tables),
         "search_columns": _payload_search_column_stats(connection, config, tables),
+    }
+    if lazy is not None:
+        report["lazy"] = _payload_lazy_stats(config, lazy)
+    return report
+
+
+def _payload_lazy_stats(config: DredgeConfig, lazy: LazyArtifacts) -> dict[str, Any]:
+    """What a lazy visitor downloads at Boot versus what waits in the Pack Artifact."""
+    section = lazy.section
+    vocab_bytes = lazy.vocab_path.stat().st_size
+    offsets_bytes = lazy.offsets_path.stat().st_size
+    fuzzy = section.get("fuzzy_buckets")
+    return {
+        "delivery": config.delivery.mode,
+        "vocab_mode": section["vocab_mode"],
+        "brain_bytes": section["brain_bytes"],
+        "brain_compressed_bytes": section["brain_compressed_bytes"],
+        "vocab_bytes": vocab_bytes,
+        "vocab_terms": lazy.vocab_terms,
+        "offsets_bytes": offsets_bytes,
+        "fuzzy_index_bytes": lazy.fuzzy_index_bytes,
+        "fuzzy_terms": lazy.fuzzy_terms,
+        "fuzzy_bucket_bytes": fuzzy["pack_length"] if fuzzy else None,
+        "boot_bytes": section["brain_compressed_bytes"]
+        + vocab_bytes
+        + offsets_bytes
+        + (lazy.fuzzy_index_bytes or 0),
+        "pack_bytes": section["pack_bytes"],
+        "fts_bytes": section["fts"]["pack_length"],
+        "chunk_count": section["fts"]["chunk_count"],
+        "blocks_per_chunk": section["fts"]["blocks_per_chunk"],
+        "leaf_blocks": section["fts"]["max_pg"],
     }
 
 

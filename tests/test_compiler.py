@@ -1488,6 +1488,326 @@ def test_cli_compile_accepts_jobs_flag(tmp_path: Path) -> None:
     assert (output_dir / "search-manifest.json").exists()
 
 
+LAZY_FILE_GLOBS = ("brain.*", "vocab.*", "offsets.*", "fts.*.pack", "fuzzy-index.*")
+LEAF_WHERE = "id > 10 AND ((id >> 32) & 31) = 0"
+V1_MANIFEST_KEYS = {
+    "manifest_version",
+    "db_schema_version",
+    "db_file",
+    "db_sha256",
+    "db_bytes",
+    "db_compressed_bytes",
+    "db_compression",
+    "sqlite_page_size",
+    "page_count",
+    "config_hash",
+    "runtime_min_version",
+}
+
+
+def test_full_delivery_keeps_the_v1_manifest_and_emits_no_lazy_files(
+    tmp_path: Path,
+) -> None:
+    config_path, output_dir = _write_fixture_project(tmp_path)
+    omitted = compile_site(config_path, runtime_assets=False)
+    omitted_manifest = omitted.manifest_path.read_bytes()
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["delivery"] = {"mode": "full", "vocab": "split", "chunk_blocks": 2}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    explicit = compile_site(config_path, runtime_assets=False)
+
+    assert explicit.manifest_path.read_bytes() == omitted_manifest
+    for result in (omitted, explicit):
+        assert result.manifest["manifest_version"] == 1
+        assert set(result.manifest) == V1_MANIFEST_KEYS
+        assert result.compressed_db_path is not None
+        assert result.compressed_db_path.exists()
+        assert "lazy" not in result.metrics["payload_report"]
+        assert "lazy_packaging" not in result.metrics["phases"]
+    assert not [path for pattern in LAZY_FILE_GLOBS for path in output_dir.glob(pattern)]
+
+
+@pytest.mark.parametrize(
+    ("delivery", "message"),
+    [
+        ("lazy", "delivery must be an object"),
+        ({"mode": "stream"}, "delivery.mode must be one of"),
+        ({"vocab": "hapax"}, "delivery.vocab must be one of"),
+        ({"chunk_blocks": 0}, "delivery.chunk_blocks must be an integer"),
+        ({"chunk_blocks": 2.5}, "delivery.chunk_blocks must be an integer"),
+        ({"chunk_blocks": True}, "delivery.chunk_blocks must be an integer"),
+        ({"chunk_blocks": 65536}, "delivery.chunk_blocks must be an integer"),
+        ({"lazy_store": True}, "delivery.lazy_store is not yet implemented"),
+        (
+            {"encode_string_facets": True},
+            "delivery.encode_string_facets is not yet implemented",
+        ),
+        ({"pack": "fts"}, "unknown key(s) on delivery: pack"),
+    ],
+)
+def test_delivery_config_is_validated(
+    tmp_path: Path, delivery: Any, message: str
+) -> None:
+    config_path, output_dir = _write_fixture_project(tmp_path, delivery=delivery)
+
+    with pytest.raises(BuildError) as error:
+        compile_site(config_path)
+
+    assert error.value.code == "CONFIG_INVALID"
+    assert message in str(error.value)
+    assert not output_dir.exists()
+
+
+def test_delivery_config_defaults(tmp_path: Path) -> None:
+    config_path, _ = _write_fixture_project(tmp_path, delivery={"mode": "lazy"})
+
+    delivery = load_config(config_path).delivery
+
+    assert (delivery.mode, delivery.vocab, delivery.chunk_blocks) == ("lazy", "full", 4)
+    assert (delivery.lazy_store, delivery.encode_string_facets) == (False, False)
+
+
+@pytest.mark.parametrize(
+    ("mode", "vocab", "chunk_blocks"),
+    [("lazy", "full", 4), ("lazy", "split", 1), ("hybrid", "split", 3)],
+)
+def test_lazy_artifacts_reconstruct_the_full_index(
+    tmp_path: Path, mode: str, vocab: str, chunk_blocks: int
+) -> None:
+    config_path, output_dir = _write_lazy_records_project(
+        tmp_path, {"mode": mode, "vocab": vocab, "chunk_blocks": chunk_blocks}
+    )
+
+    result = compile_site(config_path, runtime_assets=False, brotli_quality=5)
+
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+    assert manifest == result.manifest
+    assert manifest["manifest_version"] == 2
+    assert manifest["delivery"] == mode
+    for key in ("db_schema_version", "sqlite_page_size", "page_count", "config_hash"):
+        assert key in manifest
+    full_db_keys = {"db_file", "db_sha256", "db_bytes", "db_compressed_bytes", "db_compression"}
+    if mode == "hybrid":
+        assert full_db_keys <= set(manifest)
+        compressed = output_dir / manifest["db_file"]
+        assert brotli.decompress(compressed.read_bytes()) == result.db_path.read_bytes()
+    else:
+        assert not full_db_keys & set(manifest)
+        assert result.compressed_db_path is None
+        assert not list(output_dir.glob("search.*.db.br"))
+
+    lazy = manifest["lazy"]
+    assert lazy["pack_format_version"] == 1
+    assert lazy["vocab_mode"] == vocab
+    assert "store_chunks" not in lazy
+
+    brain_file = output_dir / lazy["brain_file"]
+    brain_bytes = brotli.decompress(brain_file.read_bytes())
+    assert lazy["brain_compression"] == "brotli"
+    assert brain_file.stat().st_size == lazy["brain_compressed_bytes"]
+    assert len(brain_bytes) == lazy["brain_bytes"]
+    assert hashlib.sha256(brain_bytes).hexdigest() == lazy["brain_sha256"]
+    assert lazy["brain_sha256"] in lazy["brain_file"]
+    for file_key, sha_key in (
+        ("vocab_file", "vocab_sha256"),
+        ("offsets_file", "offsets_sha256"),
+    ):
+        data = (output_dir / lazy[file_key]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == lazy[sha_key]
+        assert lazy[sha_key] in lazy[file_key]
+    pack = (output_dir / lazy["pack_file"]).read_bytes()
+    assert len(pack) == lazy["pack_bytes"]
+    assert hashlib.sha256(pack).hexdigest() in lazy["pack_file"]
+
+    full = sqlite3.connect(f"file:{result.db_path}?mode=ro&immutable=1", uri=True)
+    brain_path = tmp_path / "brain.db"
+    brain_path.write_bytes(brain_bytes)
+    brain = sqlite3.connect(brain_path)
+    try:
+        leaves = dict(
+            full.execute(f"SELECT id, block FROM documents_fts_data WHERE {LEAF_WHERE}")
+        )
+        dlidx = full.execute(
+            "SELECT id, block FROM documents_fts_data "
+            "WHERE id > 10 AND ((id >> 32) & 31) != 0 ORDER BY id"
+        ).fetchall()
+        assert dlidx, "fixture must produce a doclist index"
+        fts = lazy["fts"]
+        assert fts["segid"] == {leaf_id >> 37 for leaf_id in leaves}.pop()
+        assert fts["max_pg"] == max(leaf_id & 0xFFFFFFFF for leaf_id in leaves)
+        assert fts["blocks_per_chunk"] == chunk_blocks
+        assert fts["chunk_count"] == -(-fts["max_pg"] // chunk_blocks)
+        assert fts["chunk_count"] > 1
+
+        assert brain.execute(
+            f"SELECT COUNT(*) FROM documents_fts_data WHERE {LEAF_WHERE}"
+        ).fetchone() == (0,)
+        assert brain.execute(
+            "SELECT id FROM documents_fts_data WHERE id <= 10 ORDER BY id"
+        ).fetchall() == [(1,), (10,)]
+        assert brain.execute(
+            "SELECT id, block FROM documents_fts_data "
+            "WHERE id > 10 AND ((id >> 32) & 31) != 0 ORDER BY id"
+        ).fetchall() == dlidx
+        assert brain.execute(
+            "SELECT * FROM documents_fts_idx ORDER BY segid, term"
+        ).fetchall() == full.execute(
+            "SELECT * FROM documents_fts_idx ORDER BY segid, term"
+        ).fetchall()
+        assert brain.execute("SELECT COUNT(*) FROM dredge_hydrated_chunks").fetchone() == (0,)
+        assert brain.execute("SELECT COUNT(*) FROM documents").fetchone() == (
+            result.page_count,
+        )
+
+        offsets_payload = brotli.decompress((output_dir / lazy["offsets_file"]).read_bytes())
+        assert offsets_payload[0] == 0
+        offsets = [
+            int.from_bytes(offsets_payload[i : i + 4], "little")
+            for i in range(1, len(offsets_payload), 4)
+        ]
+        assert len(offsets) == fts["chunk_count"] + 1
+        assert offsets[0] == 0 and offsets[-1] == fts["pack_length"]
+        assert fts["pack_offset"] == 0
+        decoded: dict[int, bytes] = {}
+        for chunk_id in range(fts["chunk_count"]):
+            start = fts["pack_offset"] + offsets[chunk_id]
+            payload = brotli.decompress(
+                pack[start : fts["pack_offset"] + offsets[chunk_id + 1]]
+            )
+            for pgno, block in _decode_lazy_chunk(payload):
+                assert (pgno - 1) // chunk_blocks == chunk_id
+                decoded[(fts["segid"] << 37) | pgno] = block
+        assert decoded == leaves
+
+        vocab_entries = _decode_front_coded(
+            brotli.decompress((output_dir / lazy["vocab_file"]).read_bytes())
+        )
+        full.execute(
+            "CREATE VIRTUAL TABLE temp.vocab USING fts5vocab('main', 'documents_fts', 'row')"
+        )
+        expected_vocab = full.execute("SELECT term, doc FROM temp.vocab").fetchall()
+        if vocab == "full":
+            assert "fuzzy_buckets" not in lazy
+            assert fts["pack_length"] == lazy["pack_bytes"]
+            assert vocab_entries == expected_vocab
+            return
+
+        buckets = lazy["fuzzy_buckets"]
+        assert buckets["pack_offset"] == fts["pack_length"]
+        assert buckets["pack_offset"] + buckets["pack_length"] == lazy["pack_bytes"]
+        index_data = (output_dir / buckets["index_file"]).read_bytes()
+        assert hashlib.sha256(index_data).hexdigest() == buckets["index_sha256"]
+        assert buckets["index_sha256"] in buckets["index_file"]
+        index = json.loads(brotli.decompress(index_data))
+        assert all(d >= 2 or len(t) < 2 for t, d in vocab_entries)
+        assert ("x", 1) in vocab_entries
+        bucket_entries = []
+        for prefix, (offset, length) in index.items():
+            assert buckets["pack_offset"] <= offset
+            assert offset + length <= lazy["pack_bytes"]
+            entries = _decode_front_coded(brotli.decompress(pack[offset : offset + length]))
+            assert entries and all(t[:2] == prefix and d == 1 for t, d in entries)
+            bucket_entries.extend(entries)
+        assert "ha" in index and "漢字" in index and "漫画" in index
+        assert sorted(vocab_entries + bucket_entries, key=lambda e: e[0].encode()) == (
+            expected_vocab
+        )
+    finally:
+        full.close()
+        brain.close()
+
+
+def test_lazy_build_is_deterministic(tmp_path: Path) -> None:
+    config_path, _ = _write_lazy_records_project(tmp_path, {"mode": "lazy", "vocab": "split"})
+
+    first = compile_site(config_path, runtime_assets=False, brotli_quality=5)
+    second = compile_site(config_path, runtime_assets=False, brotli_quality=5)
+
+    assert first.manifest == second.manifest
+
+
+def test_cli_delivery_flag_overrides_config_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, output_dir = _write_fixture_project(
+        tmp_path, delivery={"mode": "full", "vocab": "split"}
+    )
+    metrics_path = tmp_path / "metrics.json"
+
+    assert (
+        main(
+            [
+                "compile",
+                "--config",
+                str(config_path),
+                "--no-runtime-assets",
+                "--delivery",
+                "hybrid",
+                "--metrics-json",
+                str(metrics_path),
+            ]
+        )
+        == 0
+    )
+
+    manifest = json.loads((output_dir / "search-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["manifest_version"] == 2
+    assert manifest["delivery"] == "hybrid"
+    assert manifest["lazy"]["vocab_mode"] == "split"
+    assert (output_dir / manifest["db_file"]).exists()
+
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    lazy_report = metrics["payload_report"]["lazy"]
+    assert lazy_report["delivery"] == "hybrid"
+    assert lazy_report["brain_compressed_bytes"] == manifest["lazy"]["brain_compressed_bytes"]
+    assert lazy_report["pack_bytes"] == manifest["lazy"]["pack_bytes"]
+    assert lazy_report["chunk_count"] == manifest["lazy"]["fts"]["chunk_count"]
+    assert lazy_report["vocab_bytes"] > 0
+    assert lazy_report["offsets_bytes"] > 0
+    assert lazy_report["fuzzy_index_bytes"] > 0
+    assert "lazy_packaging" in metrics["phases"]
+
+    output = capsys.readouterr().out
+    assert "lazy delivery (hybrid, vocab split" in output
+    for label in ("boot brain", "vocabulary", "chunk offsets", "fuzzy index", "pack artifact"):
+        assert label in output
+
+    assert (
+        main(
+            [
+                "compile",
+                "--config",
+                str(config_path),
+                "--no-runtime-assets",
+                "--delivery",
+                "full",
+            ]
+        )
+        == 0
+    )
+    manifest = json.loads((output_dir / "search-manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest) == V1_MANIFEST_KEYS
+
+
+def test_cli_lazy_compile_omits_full_database_artifact(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path, output_dir = _write_fixture_project(tmp_path)
+
+    assert (
+        main(["compile", "--config", str(config_path), "--no-runtime-assets", "--delivery", "lazy"])
+        == 0
+    )
+
+    manifest = json.loads((output_dir / "search-manifest.json").read_text(encoding="utf-8"))
+    assert manifest["delivery"] == "lazy"
+    assert "db_file" not in manifest
+    output = capsys.readouterr().out
+    assert "compressed:" not in output
+    assert "lazy delivery (lazy, vocab full" in output
+
+
 def _plan_uses_index(
     connection: sqlite3.Connection,
     sql: str,
@@ -1513,6 +1833,7 @@ def _write_fixture_project(
     search_fields: list[dict[str, str]] | None = None,
     search_weights: dict[str, float] | None = None,
     boosts: dict[str, Any] | None = None,
+    delivery: Any = None,
 ) -> tuple[Path, Path]:
     source_dir = tmp_path / "site"
     output_dir = tmp_path / "search"
@@ -1625,8 +1946,94 @@ def _write_fixture_project(
         config["search_weights"] = search_weights
     if boosts is not None:
         config["boosts"] = boosts
+    if delivery is not None:
+        config["delivery"] = delivery
     if client is not None:
         config["client"] = client
     config_path = tmp_path / "dredge.config.json"
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     return config_path, output_dir
+
+
+def _write_lazy_records_project(
+    tmp_path: Path, delivery: dict[str, Any]
+) -> tuple[Path, Path]:
+    """Records whose index spans many leaf pages, with a doclist long enough for a dlidx."""
+    output_dir = tmp_path / "search"
+    lines = []
+    for doc_id in range(80):
+        body = [
+            "common " * 300,
+            f"hapax{doc_id:03d}",
+            " ".join(f"shared{(doc_id + n) % 40}" for n in range(30)),
+        ]
+        if doc_id == 0:
+            body.append("x 漢字 漫画")
+        lines.append(
+            json.dumps(
+                {
+                    "id": f"r{doc_id}",
+                    "url": f"/r/{doc_id}",
+                    "fields": {"title": f"Record {doc_id}", "body": " ".join(body)},
+                },
+                ensure_ascii=False,
+            )
+        )
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    records_path = tmp_path / "records.jsonl"
+    records_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    config_path = tmp_path / "dredge.config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "source": {"type": "jsonl", "path": str(records_path)},
+                "output_dir": str(output_dir),
+                "delivery": delivery,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config_path, output_dir
+
+
+def _read_varint(data: bytes, position: int) -> tuple[int, int]:
+    value = shift = 0
+    while True:
+        byte = data[position]
+        position += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            return value, position
+
+
+def _decode_front_coded(data: bytes) -> list[tuple[str, int]]:
+    count = int.from_bytes(data[:4], "little")
+    position = 4
+    previous = b""
+    entries = []
+    for _ in range(count):
+        prefix, position = _read_varint(data, position)
+        length, position = _read_varint(data, position)
+        suffix = data[position : position + length]
+        suffix.decode("utf-8")
+        position += length
+        doc_freq, position = _read_varint(data, position)
+        previous = previous[:prefix] + suffix
+        entries.append((previous.decode("utf-8"), doc_freq))
+    assert position == len(data)
+    return entries
+
+
+def _decode_lazy_chunk(payload: bytes) -> list[tuple[int, bytes]]:
+    block_count = int.from_bytes(payload[:2], "little")
+    position = 2
+    blocks = []
+    for _ in range(block_count):
+        pgno = int.from_bytes(payload[position : position + 4], "little")
+        length = int.from_bytes(payload[position + 4 : position + 8], "little")
+        position += 8
+        blocks.append((pgno, payload[position : position + length]))
+        position += length
+    assert position == len(payload)
+    return blocks
