@@ -9,6 +9,7 @@ from .compiler import (
     BROTLI_MAX_QUALITY,
     BROTLI_MIN_QUALITY,
     BROTLI_QUALITY,
+    DELIVERY_MODES,
     BuildError,
     compile_site,
     format_payload_report,
@@ -69,6 +70,12 @@ def main(argv: list[str] | None = None) -> int:
                     "Brotli quality for the compressed search database "
                     f"(default: {BROTLI_QUALITY})"
                 ),
+            )
+            command_parser.add_argument(
+                "--delivery",
+                choices=DELIVERY_MODES,
+                default=None,
+                help="Delivery mode, overriding the config's delivery.mode",
             )
             command_parser.add_argument(
                 "--no-runtime-assets",
@@ -157,12 +164,14 @@ def main(argv: list[str] | None = None) -> int:
             jobs=args.jobs,
             runtime_assets=args.runtime_assets,
             precompress_assets=args.precompress_assets,
+            delivery_mode=args.delivery,
         )
         for warning in result.warnings:
             print(f"warning[{warning.code}]: {warning.message}", file=sys.stderr)
         print(f"compiled {result.page_count} pages")
         print(f"database: {result.db_path}")
-        print(f"compressed: {result.compressed_db_path}")
+        if result.compressed_db_path is not None:
+            print(f"compressed: {result.compressed_db_path}")
         print(f"manifest: {result.manifest_path}")
         if args.metrics_json is not None:
             print(f"metrics: {args.metrics_json}")

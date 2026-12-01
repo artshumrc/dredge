@@ -41,6 +41,7 @@ _PHASES: tuple[tuple[str, str], ...] = (
     ("fts_optimize", "Optimizing full-text index"),
     ("vacuum_into", "Compacting database"),
     ("hashing", "Hashing database"),
+    ("lazy_packaging", "Packaging lazy artifacts"),
     ("post_build_checks", "Verifying database"),
     ("compression", "Compressing database"),
     ("manifest_write", "Writing manifest"),
