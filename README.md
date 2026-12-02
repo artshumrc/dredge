@@ -167,24 +167,90 @@ A site whose data is already structured can skip HTML. With a `jsonl` source eac
 
 ### Lazy delivery
 
-`"delivery": { "mode": "lazy" }` ships a **Boot Brain** in place of the Database Artifact: the same database without its FTS5 leaf blocks, which move into a pack the Runtime fetches by HTTP Range as searches reach them. A cold Boot downloads the Boot Brain, the vocabulary, and the chunk offsets; every chunk a search then hydrates is written into the visitor's OPFS copy of the Boot Brain, so a warm visit reuses it.
+For large corpora (tens of megabytes compressed), `"delivery": { "mode": "lazy" }` replaces the upfront Database Artifact download with a compact **Boot Brain** plus on-demand HTTP `Range` hydration from a static **Pack Artifact** — still 100% static files with zero server compute, and bit-identical results (ranking, phrases, Proximity, Boosts, Term Variants, Corrections, Fuzzy Forms, Facets, and `suggest`).
 
-- `mode`: `full` (the default) ships the Database Artifact alone under `manifest_version` 1. `lazy` ships only the lazy artifacts, under `manifest_version` 2 with a `lazy` section describing them. `hybrid` ships both.
-- `vocab`: `full` (the default) puts every index term in the vocabulary fetched at Boot. `split` holds back terms found on a single page, in pack buckets by two-character prefix that a search fetches only when it reads that stretch of the vocabulary.
-- `chunk_blocks`: leaf blocks per pack chunk, the unit the Runtime hydrates. An integer from 1 to 65535; defaults to 4.
-- `lazy_store` and `encode_string_facets` are reserved: `true` fails the build (`CONFIG_INVALID`) as not yet implemented.
+```json
+{
+  "delivery": {
+    "mode": "lazy",
+    "vocab": "split",
+    "chunk_blocks": 4
+  }
+}
+```
 
-Under `full`, `vocab` and `chunk_blocks` are validated but change nothing. A lazy or hybrid build writes, beside the Manifest:
+#### Config options
 
-- `brain.<sha>.db.br` — the Boot Brain.
-- `vocab.<sha>.fc.br` — the front-coded vocabulary.
-- `offsets.<sha>.bin.br` — where each chunk starts in the pack.
-- `fuzzy-index.<sha>.json.br` — where each held-back bucket sits in the pack (`split` only).
-- `fts.<sha>.pack` — the leaf blocks as Brotli chunks, fetched by HTTP Range.
+- `mode`:
+  - `"full"` (default): ships only `search.<sha>.db.br` under `manifest_version` 1. Best for small and medium sites where the whole compressed database is only a few megabytes.
+  - `"lazy"`: ships only the lazy artifacts under `manifest_version` 2 with a `lazy` section. Best for large sites on hosts confirmed to support HTTP `Range` (`206 Partial Content`), such as GitHub Pages, S3, R2, GCS, Cloudflare Pages, or Netlify.
+  - `"hybrid"`: ships **both** `search.<sha>.db.br` and the lazy artifacts under `manifest_version` 2. Lets the client choose `"full"` vs `"lazy"` per visitor and automatically falls back to `"full"` if a network proxy or host strips `Range` headers. *(Note: roughly doubles deployed storage in `output_dir`.)*
+- `vocab`:
+  - `"full"` (default): includes every index term in the front-coded vocabulary fetched at Boot.
+  - `"split"`: ships only terms appearing in at least two documents (`df >= 2`) at Boot, and stores single-document (`df == 1`) terms in two-character prefix buckets inside the Pack Artifact. Buckets are fetched on demand only when a query's vocabulary lookup (such as `fuzzy: true` or a single-document prefix/term lookup) touches that prefix. Recommended for OCR or archival corpora with large single-document vocabularies.
+- `chunk_blocks`: FTS5 leaf blocks per Brotli chunk in the Pack Artifact — the unit the Runtime fetches and hydrates. Integer `1`–`65535`; defaults to `4`.
+- `lazy_store` and `encode_string_facets`: reserved for future Phase 2 extensions; setting either to `true` fails validation (`CONFIG_INVALID`).
 
-`hybrid` also writes the full `search.<sha>.db.br`; `lazy` does not. On a hybrid build the client's `delivery: "auto"` boots lazy and `"full"` boots the Database Artifact.
+Under `mode: "full"`, `vocab` and `chunk_blocks` are validated but emit no lazy files.
 
-A Range fetch that goes wrong fails the search with `RANGE_NOT_SUPPORTED` when the host answered with the whole file (HTTP 200) or a different range, and with `RANGE_FETCH_FAILED` when it failed before a response (a network error or CORS), returned an HTTP error, or cut the body short. On a hybrid build a lazy session that meets `RANGE_NOT_SUPPORTED` instead re-boots once in full delivery and replays the request. Hosting requirements are under [Runtime assets](#runtime-assets).
+#### Emitted artifacts & Manifest v2
+
+A `lazy` or `hybrid` build writes `search-manifest.json` (`manifest_version: 2`, `delivery: "lazy" | "hybrid"`, and a `lazy` object with `pack_format_version: 1`) alongside these content-hashed files in `output_dir`:
+
+- `brain.<sha>.db.br` — the **Boot Brain** (full `documents`, Facet/Sort indexes, `dredge_*` tables, `documents_fts_idx`, and `dlidx`, with FTS5 leaf blocks stripped and an empty `dredge_hydrated_chunks` table).
+- `vocab.<sha>.fc.br` — binary front-coded vocabulary (all terms for `full`, `df >= 2` terms for `split`).
+- `offsets.<sha>.bin.br` — chunk byte-offset table into the Pack Artifact.
+- `fuzzy-index.<sha>.json.br` — two-character prefix → `[offset, length]` map into the Pack Artifact (`vocab: "split"` only).
+- `fts.<sha>.pack` — the **Pack Artifact**: Brotli-compressed FTS5 leaf chunks (followed by held-back `df == 1` vocabulary buckets when `vocab: "split"`), fetched via HTTP `Range`.
+- `search.<sha>.db.br` — emitted only in `hybrid` (and `full`) mode; omitted in `lazy`.
+
+On a cold Boot, the Runtime downloads and verifies the Boot Brain, vocabulary, chunk offsets, and (if `split`) `fuzzy-index` in parallel — never `fts.<sha>.pack`. On each search (or `suggest` with a Suggestion Context), the Runtime resolves all expanded terms locally, maps them to missing chunks via `documents_fts_idx`, coalesces nearby chunks, fetches them in **one parallel HTTP `Range` wave**, and inserts them into `documents_fts_data` and `dredge_hydrated_chunks` inside one transaction.
+
+#### OPFS persistence, multi-tab coordination & memory fallback
+
+- **Warm visits:** Hydrated chunks persist inside the visitor's OPFS copy of the Boot Brain (stored at `/dredge/lazy-<brain_sha256>.db`), so previously searched terms execute with zero network requests across page reloads until a new build publishes a new hash.
+- **`client.isCached()`:** Honors the client's `delivery` option; in lazy mode it reports whether the Boot Brain is already cached in OPFS (or open in another tab).
+- **Multi-tab:** Leader/follower coordination uses mode-namespaced locks and channels (`lazy:<brain_sha256>` vs `<db_sha256>`). Only the leader tab fetches Range slices and writes to OPFS; follower tabs relay queries transparently.
+- **No OPFS / over quota:** Falls back automatically to an in-memory SQLite Boot Brain that hydrates chunks for the current session.
+
+#### Client usage & error handling
+
+```ts
+import { DredgeClientError, DredgeSearchClient } from "./dredge-client";
+
+const client = new DredgeSearchClient({
+  workerUrl: "/search/dredge-worker.js",
+  manifestUrl: "/search/search-manifest.json",
+  // "auto" (default): uses lazy when the Manifest provides it, else full.
+  // "full" | "lazy": requires that mode; fails Boot with DELIVERY_UNAVAILABLE if absent.
+  delivery: "auto",
+});
+
+try {
+  const response = await client.search({ query: "bethune", fuzzy: true, includeFacets: true });
+} catch (err) {
+  if (err instanceof DredgeClientError) {
+    // RANGE_NOT_SUPPORTED: host returned HTTP 200 or mismatched Content-Range (aborted immediately)
+    // RANGE_FETCH_FAILED: network/CORS error, non-206 HTTP status, or truncated body
+    // DELIVERY_UNAVAILABLE: explicit delivery option is not shipped by the Manifest
+  }
+}
+```
+
+- On a **`lazy`** build, `RANGE_NOT_SUPPORTED` and `RANGE_FETCH_FAILED` reject that search/suggest request (the stream is aborted immediately on HTTP `200` so the full pack is never downloaded).
+- On a **`hybrid`** build, hitting `RANGE_NOT_SUPPORTED` automatically triggers a one-time fallback: the leader re-boots in `full` mode (downloading `search.<sha>.db.br`) and replays the in-flight request transparently.
+
+#### Adopting lazy delivery in an existing project
+
+1. **Upgrade Dredge** in your build environment so the Compiler and Runtime match (`manifest_version` 2 requires a Runtime built from the same Dredge version; mixing an older worker with a v2 Manifest fails with `SCHEMA_VERSION_MISMATCH`).
+2. **Add `delivery` to `dredge.config.json`** — e.g. `"delivery": { "mode": "lazy", "vocab": "split" }` for large OCR corpora, or `"mode": "hybrid"` if you want runtime choice / automatic fallback.
+3. **Clean `output_dir` before compiling** (or delete stale `search.*.db.br`, `brain.*`, `vocab.*`, `offsets.*`, `fuzzy-index.*`, and `fts.*.pack` files on deploy). `dredge compile` only retires old `dredge-*` runtime files; old `search.*.db.br` files would otherwise remain in your deploy directory.
+4. **Recompile and regenerate the typed client:**
+   ```sh
+   dredge compile --config dredge.config.json
+   dredge codegen --config dredge.config.json   # updates DredgeClientOptions.delivery & error codes
+   ```
+5. **Deploy the whole `output_dir`** (`search-manifest.json`, lazy artifacts, and the refreshed `dredge-worker.js` / WASM assets) together, and verify Range serving on your host (see [Hosting lazy delivery (GitHub Pages, S3/R2, CDNs)](#hosting-lazy-delivery-github-pages-s3r2-cdns)).
 
 ## Query language
 
@@ -394,9 +460,40 @@ artifact is the one way to meet `SCHEMA_VERSION_MISMATCH` on a correct deploy.
 
 Compression is left to the host, because a browser only decompresses a response its server marked `Content-Encoding`. Hosts that compress on the fly — GitHub Pages, Netlify, Cloudflare, Vercel — need nothing from Dredge; GitHub Pages gzips these assets including the `.wasm`. On a host configured to serve precompressed files from disk (nginx `brotli_static`/`gzip_static`, Caddy `precompressed`), `--precompress` writes a `.br` (Brotli quality 11) and `.gz` beside each asset, which takes the 1,277 kB of Runtime from 551 kB gzipped on the fly down to 454 kB. Hosts without that mechanism never request the sidecars, so leave them off.
 
-[Lazy delivery](#lazy-delivery) asks more of the host. It must answer HTTP Range requests on the `fts.<sha>.pack` with `206 Partial Content` (`Accept-Ranges: bytes`), and serve the pack byte for byte: compressing or re-encoding it on the fly breaks the ranges. Served cross-origin, those requests must pass CORS with `Content-Range` exposed (`Access-Control-Expose-Headers: Content-Range`). Where Range support is uncertain, compile `hybrid`, so a session that meets `RANGE_NOT_SUPPORTED` falls back to the full Database Artifact.
+### Hosting lazy delivery (GitHub Pages, S3/R2, CDNs)
 
-Every installed file is named `dredge-*`. That is what lets a reinstall retire the previous version's content-hashed payloads instead of leaving them to accumulate; nothing else in `output_dir` — the `search.*` database artifacts included — is ever touched.
+[Lazy delivery](#lazy-delivery) has three host requirements for `fts.<sha>.pack`:
+
+1. **HTTP Range support:** Answer `Range: bytes=start-end` with `206 Partial Content`, `Accept-Ranges: bytes`, and a matching `Content-Range: bytes start-end/total`.
+2. **Byte-for-byte delivery (no on-the-fly compression on `.pack`):** Chunks inside `fts.<sha>.pack` are already individually Brotli-compressed. Applying `Content-Encoding: gzip` or `br` on the fly alters byte offsets and breaks Range reads. *(By contrast, the Boot-time `.br` sidecars — `brain.<sha>.db.br`, `vocab.<sha>.fc.br`, `offsets.<sha>.bin.br`, `fuzzy-index.<sha>.json.br` — work both as raw `.br` bytes and when a host transparently decodes `Content-Encoding: br`, because the Runtime checks SHA-256 before decompressing.)*
+3. **CORS when served cross-origin:** When `fts.<sha>.pack` is hosted on a different origin (for example an S3, R2, or GCS bucket), configure CORS to allow the `Range` request header and expose `Content-Range`:
+   - `Access-Control-Allow-Origin: https://<your-site>` (or `*`)
+   - `Access-Control-Allow-Methods: GET, HEAD`
+   - `Access-Control-Allow-Headers: Range`
+   - `Access-Control-Expose-Headers: Content-Range, Content-Length`
+
+**GitHub Pages notes:**
+
+- **Same-origin works out of the box:** When `output_dir` is deployed inside the GitHub Pages site (e.g. `/<repo>/dredge/`), GitHub Pages serves `fts.<sha>.pack` with `206 Partial Content`, `Accept-Ranges: bytes`, and uncompressed `application/octet-stream`, and needs no CORS configuration.
+- **File & site size limits:** Keep individual files under GitHub Pages' **100 MB** limit (especially if committed to git) and total site artifacts well under the **1 GB** published-site limit. If your `fts.<sha>.pack` is near 100 MB, prefer `mode: "lazy"` over `"hybrid"` (or host the artifacts in R2/S3 with the CORS headers above).
+- **Caching headers:** All content-hashed artifacts (`brain.*`, `vocab.*`, `offsets.*`, `fuzzy-index.*`, `fts.*.pack`, `search.*`, hashed `dredge-*.wasm`/`.js`) are safe to cache immutably. `search-manifest.json`, `dredge-client.js`, and `dredge-worker.js` keep fixed names and should use short cache lifetimes. Note that the Runtime sends Range requests with `cache: "no-store"` so Chromium does not serialize concurrent Range fetches to the same URL; hydrated chunks are cached in OPFS instead.
+- **Local dev servers:** Your local preview/dev server must also return `206 Partial Content` for Range requests against `fts.<sha>.pack` (standard Vite / SvelteKit `vite dev` and `vite preview` do; custom middleware returning HTTP `200` will trigger `RANGE_NOT_SUPPORTED` in `lazy` mode or fall back in `hybrid` mode).
+
+**Verify Range support on a deployed host:**
+
+```sh
+curl -sI -H "Range: bytes=0-63" https://<host>/<path>/fts.<sha>.pack
+```
+
+Expected headers:
+- `HTTP/2 206` *(never `200`)*
+- `content-range: bytes 0-63/<pack_bytes>`
+- `content-length: 64`
+- **No** `content-encoding` header
+
+Where Range support is uncertain, compile `mode: "hybrid"`, so a session that meets `RANGE_NOT_SUPPORTED` falls back automatically to the full Database Artifact.
+
+Every installed file is named `dredge-*`. That is what lets a reinstall retire the previous version's content-hashed payloads instead of leaving them to accumulate; nothing else in `output_dir` — neither `search.*` nor the lazy `brain.*`/`vocab.*`/`offsets.*`/`fuzzy-index.*`/`fts.*` artifacts — is ever touched.
 
 Pass `--no-runtime-assets` to leave the Runtime out entirely, and install it as its own step:
 
@@ -419,4 +516,4 @@ pnpm run vendor
 
 ## Vocabulary
 
-Project vocabulary is defined in `CONTEXT.md`. Use those terms when discussing Dredge internals: Facet, Store Field, Sort Field, Field, Field Role, Record, Database Artifact, Boot, Manifest, Runtime, Compiler, Search Column, Boost, Term Variant (and Variant Group), Query AST, Correction, Fuzzy Form, Proximity, and Suggestion Context.
+Project vocabulary is defined in `CONTEXT.md`. Use those terms when discussing Dredge internals: Facet, Store Field, Sort Field, Field, Field Role, Record, Database Artifact, Boot Brain, Pack Artifact, Delivery Mode, Boot, Manifest, Runtime, Compiler, Search Column, Boost, Term Variant (and Variant Group), Query AST, Correction, Fuzzy Form, Proximity, and Suggestion Context.

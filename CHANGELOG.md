@@ -6,6 +6,10 @@ All notable changes to Dredge are documented here. This project adheres to
 
 ## Unreleased
 
+- Opt-in **lazy delivery** (`delivery.mode`: `"full"` default, `"lazy"`, or `"hybrid"`, plus `--delivery` on `dredge compile`): compiles a compact **Boot Brain** (`brain.<sha>.db.br`), binary front-coded vocabulary (`vocab.<sha>.fc.br`), chunk offsets (`offsets.<sha>.bin.br`), and a static **Pack Artifact** (`fts.<sha>.pack`) under `manifest_version` 2 so the Runtime hydrates only the FTS5 leaf chunks each query needs in one parallel HTTP `Range` wave, persisting hydrated chunks into OPFS across reloads with bit-identical results.
+- `delivery.vocab: "split"` holds back single-document (`df == 1`) vocabulary terms in two-character prefix buckets (`fuzzy-index.<sha>.json.br` + Pack Artifact) fetched on demand, and `delivery.chunk_blocks` tunes Brotli chunk granularity (default `4`).
+- `DredgeSearchClient` accepts `delivery?: "auto" | "full" | "lazy"` (forwarded on `init` and `isCached`), adds `RANGE_NOT_SUPPORTED`, `RANGE_FETCH_FAILED`, and `DELIVERY_UNAVAILABLE` error codes, and automatically falls back once to full delivery when a `hybrid` deployment encounters `RANGE_NOT_SUPPORTED`.
+
 ## 0.6.1 — 2026-11-19
 
 - Proximity's top tier takes the reader's last word in full and counts the words of an identifier such as `of 1954`, so an exact phrase no longer ties with or falls behind near-misses.

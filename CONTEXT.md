@@ -25,14 +25,25 @@ Whether a field is a `facet`, `store` or `sort` field, recorded in the shipped d
 One line of a `jsonl` source: a document already split into Search Column text, Facets, Sort Fields and Store Fields, compiled without HTML extraction.
 
 **Database Artifact**:
-The single SQLite database Dredge ships (body FTS included). A cold visitor downloads, verifies, and persists it to OPFS; a warm visitor reopens the OPFS copy directly. When OPFS is unavailable or over quota it opens in WASM memory for that session instead.
+The single SQLite database Dredge ships in `full` Delivery Mode (body FTS included). A cold visitor downloads, verifies, and persists it to OPFS; a warm visitor reopens the OPFS copy directly. When OPFS is unavailable or over quota it opens in WASM memory for that session instead.
 _Avoid_: hot tier, full tier, shard
 
+**Boot Brain**:
+The compact SQLite database (`brain.<sha>.db.br`) shipped in `lazy` or `hybrid` Delivery Mode: the same schema, `documents`, Facet and Sort Field indexes, `dredge_*` metadata tables, and FTS5 routing tree (`documents_fts_idx`, `dlidx`), with all FTS5 leaf blocks removed. As searches run, hydrated leaf blocks are written into the visitor's OPFS copy (tracked in `dredge_hydrated_chunks`) so warm visits reuse them.
+_Avoid_: hot tier, metadata db
+
+**Pack Artifact**:
+The single static file (`fts.<sha>.pack`) shipped alongside a Boot Brain, holding Brotli-compressed chunks of FTS5 leaf blocks (and, under `vocab: "split"`, held-back single-document vocabulary buckets). The Runtime fetches coalesced slices on demand via HTTP `Range` (`206 Partial Content`). Must be served byte for byte without transport `Content-Encoding`.
+_Avoid_: shard, bundle
+
+**Delivery Mode**:
+How a compiled site delivers its index: `full` (default, single Database Artifact under `manifest_version` 1), `lazy` (Boot Brain, front-coded vocabulary, offsets, and Pack Artifact under `manifest_version` 2), or `hybrid` (both, letting the client pick via `delivery` and falling back to `full` on `RANGE_NOT_SUPPORTED`).
+
 **Boot**:
-The worker bringing the database up on `init`: fetch the Manifest, then either open the cached OPFS copy (warm) or download → decompress → verify → persist → open (cold), emitting status up to `ready`.
+The worker bringing the database up on `init`: fetch the Manifest, then either open the cached OPFS copy (warm) or download → decompress → verify → persist → open (cold), emitting status up to `ready`. In `lazy` Delivery Mode, Boot downloads and verifies the Boot Brain, front-coded vocabulary, chunk offsets, and optional split-vocabulary index instead of the full Database Artifact.
 
 **Manifest**:
-`search-manifest.json` — the small, always-fetched JSON describing the current database artifact (file name, sha256, sizes, schema version).
+`search-manifest.json` — the small, always-fetched JSON describing the current deployment (file names, sha256 hashes, sizes, schema version, and — at `manifest_version` 2 — the `delivery` mode and `lazy` artifact section).
 
 **Runtime**:
 The browser-side library: worker (SQLite WASM + OPFS) plus the thin client that owns it.
