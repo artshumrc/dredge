@@ -59,10 +59,11 @@ def test_runtime_format_versions_match_compiler() -> None:
     }, "runtime/src/db.ts disagrees with the compiler; change both together."
 
 
-def test_changelog_opens_with_a_populated_unreleased_section() -> None:
-    # The release workflow reads these notes and retitles the section, so the
-    # heading has to be there and it has to say something.
-    assert changelog.unreleased_notes(changelog.CHANGELOG.read_text(encoding="utf-8"))
+def test_changelog_opens_with_an_unreleased_section() -> None:
+    # Stamping leaves Unreleased empty after every release; the release
+    # workflow, not CI, rejects releasing it empty.
+    _, sections = changelog.split_sections(changelog.CHANGELOG.read_text(encoding="utf-8"))
+    assert sections and sections[0][0] == changelog.UNRELEASED
 
 
 def test_changelog_released_sections_are_versioned_and_dated() -> None:

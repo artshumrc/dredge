@@ -426,40 +426,27 @@ describe("runtime search fixture", () => {
     }
   });
 
-  it("keeps all-facet p95 close to one-facet p95", () => {
+  it("counts every facet in one aggregation call", () => {
     const db = new DatabaseSync(fixtureDbPath());
     try {
       const base = makeNodeSqliteExec(db);
+      let aggregations = 0;
       const exec: typeof base = (sql, bind) => {
-        // Model the fixed worker/WASM cost paid for every aggregation call. A
-        // single aggregate pays it once regardless of the requested dimensions.
-        if (/\bgroup\s+by\b/i.test(sql)) {
-          const until = performance.now() + 1;
-          while (performance.now() < until) {
-            // Intentionally synchronous: Exec is the worker's synchronous seam.
-          }
-        }
+        if (/\bgroup\s+by\b/i.test(sql)) aggregations += 1;
         return base(sql, bind);
       };
       const schema = introspectSchema(exec);
       const facetNames = [...schema.scalarColumns, ...schema.arrayFacets.keys()];
+      expect(facetNames.length).toBeGreaterThan(1);
 
-      const measure = (includeFacets: string[]) => {
-        const samples: number[] = [];
-        for (let index = 0; index < 20; index += 1) {
-          const started = performance.now();
-          search(exec, schema, { query: "temple", includeFacets, limit: 0 });
-          samples.push(performance.now() - started);
-        }
-        samples.sort((left, right) => left - right);
-        return samples[Math.ceil(samples.length * 0.95) - 1];
+      const countAggregations = (includeFacets: string[]) => {
+        aggregations = 0;
+        search(exec, schema, { query: "temple", includeFacets, limit: 0 });
+        return aggregations;
       };
 
-      measure(facetNames);
-      const oneFacetP95 = measure(facetNames.slice(0, 1));
-      const allFacetsP95 = measure(facetNames);
-
-      expect(allFacetsP95).toBeLessThan(oneFacetP95 * 2.5);
+      expect(countAggregations(facetNames.slice(0, 1))).toBe(1);
+      expect(countAggregations(facetNames)).toBe(1);
     } finally {
       db.close();
     }
